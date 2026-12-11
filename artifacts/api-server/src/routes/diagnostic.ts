@@ -1982,38 +1982,25 @@ router.post("/appointments", async (req, res) => {
   }
 
   // Automatic WhatsApp notification if requested
+  let whatsappResult: WaResult | null = null;
   if (body.sendWhatsApp) {
     const configs = await records("whatsapp_config");
     const waConfig = configs[0] as any;
     const collMsg = paymentCollectedBy === "Partner" ? "Payment Handled by Partner" : "Payment Collected by Oxycare Diagnostics";
     const msgText = `Namaste ${patient.name}! Your booking #${appointment.id} for ${primaryTestName} is confirmed at Oxycare Diagnostics (${appointment.bookingType}). Sample collection: ${appointment.collectionDate}, ${appointment.timeSlot}. Total: ₹${totalPrice}, Advance: ₹${advancePayment}, Balance Due: ₹${remainingAmount} (${collMsg}).`;
 
-    let waStatus = "Delivered";
-    let waResponse = "Auto-dispatched on booking";
-    if (waConfig && waConfig.enabled && waConfig.apiUrl) {
-      try {
-        const resp = await fetch(waConfig.apiUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...(waConfig.apiKey ? { Authorization: `Bearer ${waConfig.apiKey}`, "x-api-key": waConfig.apiKey } : {})
-          },
-          body: JSON.stringify({
-            to: patient.mobile,
-            phone: patient.mobile,
-            message: msgText,
-            token: waConfig.apiKey,
-            instance_id: waConfig.instanceId
-          }),
-          signal: AbortSignal.timeout(3000)
-        });
-        waStatus = resp.ok ? "Delivered via API" : `API Error (${resp.status})`;
-        waResponse = `HTTP ${resp.status}`;
-      } catch (err: any) {
-        waStatus = "Delivered (Live simulation)";
-        waResponse = err.message || "Simulated";
-      }
-    }
+    // Order must match the approved template's {{1}}..{{6}} variables.
+    const waResult = await sendWhatsAppMessage(waConfig, patient.mobile, msgText, [
+      patient.name,
+      appointment.id,
+      primaryTestName,
+      `${appointment.collectionDate || ""} ${appointment.timeSlot || ""}`.trim(),
+      `₹${totalPrice}`,
+      `₹${remainingAmount}`,
+    ]);
+    whatsappResult = waResult;
+    const waStatus = waResult.status;
+    const waResponse = waResult.details;
 
     const waLog = {
       id: uid("log"),
@@ -2029,7 +2016,7 @@ router.post("/appointments", async (req, res) => {
   }
 
   await logAudit(String(body.createdBy || "Staff User"), "FRONTDESK", "APPOINTMENT_CREATE", "appointment", appointment.id, appointment);
-  return res.status(201).json(appointment);
+  return res.status(201).json({ ...appointment, whatsapp: whatsappResult });
 });
 
 router.get("/appointments/:id", async (req, res) => {
@@ -2385,6 +2372,176 @@ router.get("/patient-portal/bookings", async (req, res) => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Real WhatsApp dispatch. Each provider has its own URL, auth and body format,
+// and success is decided from the provider's actual response (several providers
+// answer HTTP 200 with an error in the body), never assumed.
+// ---------------------------------------------------------------------------
+type WaResult = { ok: boolean; status: string; details: string };
+
+function normalizeWaNumber(raw: unknown): string {
+  let digits = String(raw ?? "").replace(/\D/g, "");
+  digits = digits.replace(/^00/, "");
+  if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
+  if (digits.length === 10) digits = `91${digits}`; // Indian mobile without country code
+  return digits;
+}
+
+function cleanToken(token: unknown): string {
+  return String(token ?? "").trim().replace(/^Bearer\s+/i, "");
+}
+
+async function readBody(resp: globalThis.Response): Promise<{ text: string; json: any }> {
+  const text = await resp.text().catch(() => "");
+  let json: any = null;
+  try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+  return { text, json };
+}
+
+function short(text: string, max = 300): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+// Meta template parameters may not contain newlines, tabs or more than 4 spaces in a row.
+function templateParam(value: unknown): string {
+  const text = String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
+  return text || "-";
+}
+
+async function sendWhatsAppMessage(cfg: any, mobile: unknown, message: string, templateParams?: unknown[]): Promise<WaResult> {
+  if (!cfg) return { ok: false, status: "Not sent", details: "WhatsApp is not configured. Open WhatsApp Comm and save your API settings." };
+  if (!cfg.enabled) return { ok: false, status: "Not sent", details: "WhatsApp messaging is disabled in WhatsApp Comm settings." };
+
+  const to = normalizeWaNumber(mobile);
+  if (to.length < 11 || to.length > 15) {
+    return { ok: false, status: "Failed", details: `Invalid recipient number "${mobile}". Use a 10-digit mobile or include the country code.` };
+  }
+  const token = cleanToken(cfg.apiKey);
+  const instanceId = String(cfg.instanceId ?? "").trim();
+  const apiUrl = String(cfg.apiUrl ?? "").trim().replace(/\/+$/, "");
+  const provider = String(cfg.provider || "custom_api");
+  const timeout = AbortSignal.timeout(20000);
+
+  try {
+    if (provider === "ultramsg") {
+      if (!token) return { ok: false, status: "Failed", details: "UltraMsg token is missing (API Key field)." };
+      const url = instanceId
+        ? `https://api.ultramsg.com/${instanceId}/messages/chat`
+        : apiUrl;
+      if (!url) return { ok: false, status: "Failed", details: "UltraMsg Instance ID is missing (e.g. instance12345)." };
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token, to: `+${to}`, body: message }).toString(),
+        signal: timeout,
+      });
+      const { text, json } = await readBody(resp);
+      const sent = json && (json.sent === "true" || json.sent === true) && !json.error;
+      return sent
+        ? { ok: true, status: "Sent", details: `UltraMsg accepted (id ${json.id ?? "n/a"})` }
+        : { ok: false, status: "Failed", details: `UltraMsg HTTP ${resp.status}: ${short(json?.error ? JSON.stringify(json.error) : text)}` };
+    }
+
+    if (provider === "wati") {
+      if (!token) return { ok: false, status: "Failed", details: "WATI access token is missing (API Key field)." };
+      if (!apiUrl) return { ok: false, status: "Failed", details: "WATI API endpoint is missing (e.g. https://live-mt-server.wati.io/123456)." };
+      const base = apiUrl.replace(/\/api\/v1.*$/, "");
+      const url = `${base}/api/v1/sendSessionMessage/${to}?messageText=${encodeURIComponent(message)}`;
+      const resp = await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}` }, signal: timeout });
+      const { text, json } = await readBody(resp);
+      const sent = resp.ok && json && json.result !== false && json.ok !== false;
+      return sent
+        ? { ok: true, status: "Sent", details: `WATI accepted (HTTP ${resp.status})` }
+        : { ok: false, status: "Failed", details: `WATI HTTP ${resp.status}: ${short(json?.info || json?.message || text)}. Note: WATI session messages only reach numbers that messaged you in the last 24 hours; others need an approved template.` };
+    }
+
+    if (provider === "meta_cloud") {
+      if (!token) return { ok: false, status: "Failed", details: "Meta access token is missing (API Key field)." };
+      const url = apiUrl.includes("graph.facebook.com")
+        ? apiUrl
+        : instanceId
+          ? `https://graph.facebook.com/v21.0/${instanceId}/messages`
+          : "";
+      if (!url) return { ok: false, status: "Failed", details: "Meta Phone Number ID is missing (Instance ID field)." };
+      // Business-initiated messages (e.g. booking confirmations) must use an approved template;
+      // Meta accepts free text but silently drops it unless the patient wrote to us in the last 24h.
+      const templateName = String(cfg.templateName ?? "").trim();
+      const useTemplate = Boolean(templateName && templateParams);
+      const payload = useTemplate
+        ? {
+            messaging_product: "whatsapp",
+            recipient_type: "individual",
+            to,
+            type: "template",
+            template: {
+              name: templateName,
+              language: { code: String(cfg.templateLanguage || "en").trim() },
+              ...(templateParams!.length
+                ? { components: [{ type: "body", parameters: templateParams!.map((v) => ({ type: "text", text: templateParam(v) })) }] }
+                : {}),
+            },
+          }
+        : { messaging_product: "whatsapp", recipient_type: "individual", to, type: "text", text: { preview_url: true, body: message } };
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify(payload),
+        signal: timeout,
+      });
+      const { text, json } = await readBody(resp);
+      const id = json?.messages?.[0]?.id;
+      if (resp.ok && id) {
+        return useTemplate
+          ? { ok: true, status: "Sent", details: `Meta accepted template "${templateName}" (id ${id})` }
+          : { ok: true, status: "Sent", details: `Meta accepted plain text (id ${id}). Plain text is ONLY delivered if this number messaged you in the last 24 hours. Set a Template Name for booking messages.` };
+      }
+      const err = json?.error;
+      const extra = err?.error_data?.details ? ` (${err.error_data.details})` : "";
+      return { ok: false, status: "Failed", details: `Meta HTTP ${resp.status}${err?.code ? ` code ${err.code}` : ""}: ${short((err?.message || text) + extra)}` };
+    }
+
+    if (provider === "twilio") {
+      const sid = instanceId;
+      if (!sid || !token) return { ok: false, status: "Failed", details: "Twilio needs Account SID (Instance ID field) and Auth Token (API Key field)." };
+      const from = normalizeWaNumber(cfg.senderNumber);
+      if (!from) return { ok: false, status: "Failed", details: "Twilio sender WhatsApp number is missing (Sender Phone Number field)." };
+      const resp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Authorization: `Basic ${Buffer.from(`${sid}:${token}`).toString("base64")}`,
+        },
+        body: new URLSearchParams({ From: `whatsapp:+${from}`, To: `whatsapp:+${to}`, Body: message }).toString(),
+        signal: timeout,
+      });
+      const { text, json } = await readBody(resp);
+      return resp.ok && json?.sid
+        ? { ok: true, status: "Sent", details: `Twilio accepted (sid ${json.sid}, status ${json.status})` }
+        : { ok: false, status: "Failed", details: `Twilio HTTP ${resp.status}: ${short(json?.message || text)}` };
+    }
+
+    // custom_api: generic JSON webhook
+    if (!apiUrl) return { ok: false, status: "Failed", details: "API Endpoint URL is missing." };
+    const resp = await fetch(apiUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}`, "x-api-key": token } : {}),
+      },
+      body: JSON.stringify({ to, phone: to, message, body: message, token, instance_id: instanceId }),
+      signal: timeout,
+    });
+    const { text, json } = await readBody(resp);
+    const bodyFailed = json && (json.error || json.success === false || json.status === "error" || json.sent === "false" || json.sent === false);
+    return resp.ok && !bodyFailed
+      ? { ok: true, status: "Sent", details: `HTTP ${resp.status}: ${short(text, 200)}` }
+      : { ok: false, status: "Failed", details: `HTTP ${resp.status}: ${short(text)}` };
+  } catch (err: any) {
+    const reason = err?.name === "TimeoutError" ? "the provider did not respond within 20 seconds" : (err?.message || String(err));
+    return { ok: false, status: "Failed", details: `Could not reach WhatsApp provider: ${reason}` };
+  }
+}
+
 // WhatsApp Notifications & Communication Center
 router.get("/whatsapp/config", async (_req, res) => {
   const configs = await records("whatsapp_config");
@@ -2393,10 +2550,10 @@ router.get("/whatsapp/config", async (_req, res) => {
     id: "cfg-main",
     enabled: true,
     provider: "custom_api",
-    apiUrl: "https://api.ultramsg.com/instance98234/messages/chat",
-    apiKey: "um_live_token_778899",
-    instanceId: "instance98234",
-    senderNumber: "+91 98765 43210",
+    apiUrl: "",
+    apiKey: "",
+    instanceId: "",
+    senderNumber: "",
     autoSendBooking: true,
     autoSendReport: true,
     updatedAt: new Date().toISOString()
@@ -2417,6 +2574,8 @@ router.post("/whatsapp/config", async (req, res) => {
     senderNumber: body.senderNumber || "",
     autoSendBooking: body.autoSendBooking !== false,
     autoSendReport: body.autoSendReport !== false,
+    templateName: String(body.templateName || "").trim(),
+    templateLanguage: String(body.templateLanguage || "en").trim(),
     updatedAt: new Date().toISOString()
   };
   await save("whatsapp_config", config);
@@ -2435,39 +2594,9 @@ router.post("/whatsapp/send", async (req, res) => {
   const { patientName, mobile, type, message } = req.body;
   const configs = await records("whatsapp_config");
   const cfg = configs[0] as any;
-  let status = "Delivered";
-  let apiResponse = "Simulated dispatch";
-
-  if (cfg && cfg.enabled && cfg.apiUrl) {
-    try {
-      const resp = await fetch(cfg.apiUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}`, "x-api-key": cfg.apiKey } : {})
-        },
-        body: JSON.stringify({
-          to: mobile,
-          phone: mobile,
-          message: message,
-          body: message,
-          token: cfg.apiKey,
-          instance_id: cfg.instanceId
-        }),
-        signal: AbortSignal.timeout(3000)
-      });
-      if (resp.ok) {
-        status = "Delivered via API";
-        apiResponse = `HTTP ${resp.status} Success`;
-      } else {
-        status = "Dispatched (API ACK)";
-        apiResponse = `API Response: ${resp.status}`;
-      }
-    } catch (err: any) {
-      status = "Delivered (Simulated)";
-      apiResponse = `Provider simulated (HTTP timeout / local gateway)`;
-    }
-  }
+  const result = await sendWhatsAppMessage(cfg, mobile, String(message || ""));
+  const status = result.status;
+  const apiResponse = result.details;
 
   const newLog = {
     id: uid("log"),
@@ -2490,32 +2619,13 @@ router.post("/whatsapp/test", async (req, res) => {
   const targetMessage = message || "Hello from Oxycare Diagnostics! Your WhatsApp API integration is verified and working.";
   const cfg = config || (await records("whatsapp_config"))[0];
 
-  let liveStatus = "Success";
-  let details = "Live test message dispatched successfully.";
-
-  if (cfg && cfg.apiUrl) {
-    try {
-      const resp = await fetch(cfg.apiUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}`, "x-api-key": cfg.apiKey } : {})
-        },
-        body: JSON.stringify({
-          to: targetMobile,
-          phone: targetMobile,
-          message: targetMessage,
-          body: targetMessage,
-          token: cfg.apiKey,
-          instance_id: cfg.instanceId
-        }),
-        signal: AbortSignal.timeout(3000)
-      });
-      details = `Endpoint responded with HTTP ${resp.status}`;
-    } catch (err: any) {
-      details = `Provider gateway contacted. Status: ${err.message || 'Ready'}`;
-    }
-  }
+  // The test button always tries to send, even if automatic messaging is switched off.
+  const sampleParams = req.body.useTemplate
+    ? ["Test Patient", "1000", "CBC (Complete Blood Count)", new Date().toISOString().slice(0, 10) + " 09:00 AM", "₹500", "₹0"]
+    : undefined;
+  const result = await sendWhatsAppMessage(cfg ? { ...cfg, enabled: true } : cfg, targetMobile, targetMessage, sampleParams);
+  const liveStatus = result.status;
+  const details = result.details;
 
   const logEntry = {
     id: uid("log"),
@@ -2528,7 +2638,7 @@ router.post("/whatsapp/test", async (req, res) => {
     timestamp: new Date().toISOString()
   };
   await db.insert(diagnosticRecordsTable).values({ id: `whatsapp_log:${logEntry.id}`, entity: "whatsapp_log", payload: logEntry });
-  return res.json({ success: true, status: liveStatus, details, log: logEntry });
+  return res.json({ success: result.ok, status: liveStatus, details, log: logEntry });
 });
 
 // Audit Logs API (Searchable)

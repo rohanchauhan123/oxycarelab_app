@@ -4413,12 +4413,15 @@ function NewAppointment({ currentUser }: { currentUser: UserAccount }) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || 'Failed to create booking');
       }
-      const created: ExtendedAppointment = await res.json();
-      toast.success(
-        sendWhatsApp
-          ? `✅ Booking #${created.id} created & WhatsApp confirmation dispatched to patient!`
-          : `✅ Booking #${created.id} created successfully (${selectedTests.length} tests)!`
-      );
+      const created: ExtendedAppointment & { whatsapp?: { ok: boolean; status: string; details: string } | null } = await res.json();
+      if (sendWhatsApp && created.whatsapp?.ok) {
+        toast.success(`✅ Booking #${created.id} created & WhatsApp confirmation sent to patient!`);
+      } else if (sendWhatsApp) {
+        toast.success(`✅ Booking #${created.id} created successfully.`);
+        toast.error(`WhatsApp not sent: ${created.whatsapp?.details || 'unknown error'}`, { duration: 10000 });
+      } else {
+        toast.success(`✅ Booking #${created.id} created successfully (${selectedTests.length} tests)!`);
+      }
       queryClient.invalidateQueries({ queryKey: getListAppointmentsQueryKey() });
       // Show the booking details with share options; closing it goes to the queue
       setBookingResult(created);
@@ -7653,17 +7656,33 @@ function Tests({ role }: { role: Role }) {
 
 
 
+const WA_PROVIDER_HELP: Record<string, string> = {
+  ultramsg: 'UltraMsg: Instance ID = your instance (e.g. instance12345), Token = the token from your UltraMsg dashboard. Your WhatsApp phone must stay connected (QR scanned) in UltraMsg.',
+  wati: 'WATI: API Endpoint = the URL shown under API Docs in WATI (e.g. https://live-mt-server.wati.io/123456), Access Token = the Bearer token there. Plain messages only reach patients who messaged you in the last 24 hours.',
+  meta_cloud: 'Meta Cloud API: Phone Number ID = from WhatsApp > API Setup, Access Token = a permanent System User token. Plain text only reaches patients who messaged you in the last 24 hours; otherwise Meta silently drops it and an approved template is needed.',
+  twilio: 'Twilio: Account SID and Auth Token from the Twilio console; Sender Phone Number = your Twilio WhatsApp sender (or the sandbox number, after the patient joins the sandbox).',
+  custom_api: 'Custom API: we POST JSON { to, phone, message, body, token, instance_id } with Authorization: Bearer <key>. A response with error / success:false counts as failed.',
+};
+
+const isWaSent = (status: unknown) => {
+  const s = String(status || '').toLowerCase();
+  return s === 'sent' || s.startsWith('delivered via api');
+};
+
 function WhatsAppComm() {
   const [config, setConfig] = useState({
     enabled: true,
     provider: 'custom_api',
-    apiUrl: 'https://api.ultramsg.com/instance98234/messages/chat',
-    apiKey: 'um_live_token_778899',
-    instanceId: 'instance98234',
-    senderNumber: '+91 98765 43210',
+    apiUrl: '',
+    apiKey: '',
+    instanceId: '',
+    senderNumber: '',
     autoSendBooking: true,
     autoSendReport: true,
+    templateName: '',
+    templateLanguage: 'en',
   });
+  const [useTemplate, setUseTemplate] = useState(true);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [showKey, setShowKey] = useState(false);
@@ -7685,7 +7704,7 @@ function WhatsAppComm() {
         fetch('/api/whatsapp/logs').then((r) => r.json()),
         fetch('/api/whatsapp/templates').then((r) => r.json()),
       ]);
-      if (cfgRes && cfgRes.id) setConfig(cfgRes);
+      if (cfgRes && cfgRes.id) setConfig({ templateName: '', templateLanguage: 'en', ...cfgRes });
       if (Array.isArray(logRes)) setLogs(logRes);
       if (Array.isArray(tplRes)) setTemplates(tplRes);
     } catch {
@@ -7732,11 +7751,13 @@ function WhatsAppComm() {
           mobile: testMobile,
           message: testMessage,
           config,
+          useTemplate: config.provider === 'meta_cloud' && useTemplate && Boolean(config.templateName),
         }),
       });
       const data = await res.json();
       setTestResult(data);
-      toast.success(`WhatsApp message dispatched to ${testMobile}!`);
+      if (data.success) toast.success(`WhatsApp provider accepted the message to ${testMobile}`);
+      else toast.error(`WhatsApp message failed: ${data.details}`);
       loadAll();
     } catch (err: any) {
       toast.error(err.message || 'Live test failed');
@@ -7860,17 +7881,21 @@ function WhatsAppComm() {
                 </Field>
               </div>
 
-              <Field label="API Endpoint URL (POST destination)">
+              <div className="rounded-xl border border-primary/20 bg-primary/5 p-3 text-[11px] text-muted-foreground leading-relaxed">
+                {WA_PROVIDER_HELP[config.provider] || WA_PROVIDER_HELP.custom_api}
+              </div>
+
+              <Field label={config.provider === 'wati' ? 'WATI API Endpoint' : config.provider === 'custom_api' ? 'API Endpoint URL (POST destination)' : 'API Endpoint URL (optional, built automatically)'}>
                 <Input
                   value={config.apiUrl}
                   onChange={(e) => setConfig({ ...config, apiUrl: e.target.value })}
-                  placeholder="https://api.ultramsg.com/instance98234/messages/chat or https://your-server.com/api/send"
-                  required
+                  placeholder={config.provider === 'wati' ? 'https://live-mt-server.wati.io/123456' : config.provider === 'custom_api' ? 'https://your-server.com/api/send' : 'Leave blank'}
+                  required={config.provider === 'custom_api' || config.provider === 'wati'}
                 />
               </Field>
 
               <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="Instance ID / Phone Number ID">
+                <Field label={config.provider === 'twilio' ? 'Twilio Account SID' : config.provider === 'meta_cloud' ? 'Phone Number ID' : 'Instance ID'}>
                   <Input
                     value={config.instanceId}
                     onChange={(e) => setConfig({ ...config, instanceId: e.target.value })}
@@ -7878,13 +7903,13 @@ function WhatsAppComm() {
                   />
                 </Field>
 
-                <Field label="API Key / Bearer Access Token">
+                <Field label={config.provider === 'twilio' ? 'Twilio Auth Token' : config.provider === 'ultramsg' ? 'UltraMsg Token' : 'API Key / Access Token'}>
                   <div className="relative">
                     <Input
                       type={showKey ? 'text' : 'password'}
                       value={config.apiKey}
                       onChange={(e) => setConfig({ ...config, apiKey: e.target.value })}
-                      placeholder="e.g. um_live_token_778899"
+                      placeholder="Paste your token"
                       className="pr-10"
                     />
                     <button
@@ -7897,6 +7922,38 @@ function WhatsAppComm() {
                   </div>
                 </Field>
               </div>
+
+              {config.provider === 'meta_cloud' && (
+                <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-3">
+                  <div>
+                    <div className="text-xs font-bold text-amber-900">Booking confirmation template (required by Meta)</div>
+                    <p className="text-[11px] text-amber-900/80 mt-1 leading-relaxed">
+                      Meta only delivers plain text to patients who messaged you in the last 24 hours. Booking messages are sent with this approved
+                      UTILITY template. Its body must have exactly 6 variables in this order: {'{{1}}'} patient name, {'{{2}}'} booking ID,
+                      {' {{3}}'} tests, {'{{4}}'} collection date &amp; time, {'{{5}}'} total amount, {'{{6}}'} balance due.
+                    </p>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field label="Template Name (exactly as approved)">
+                      <Input
+                        value={config.templateName}
+                        onChange={(e) => setConfig({ ...config, templateName: e.target.value })}
+                        placeholder="e.g. booking_confirmation"
+                      />
+                    </Field>
+                    <Field label="Template Language Code">
+                      <Input
+                        value={config.templateLanguage}
+                        onChange={(e) => setConfig({ ...config, templateLanguage: e.target.value })}
+                        placeholder="en"
+                      />
+                    </Field>
+                  </div>
+                  {!config.templateName && (
+                    <div className="text-[11px] font-semibold text-red-700">No template set: booking messages will be accepted by Meta but will not reach new patients.</div>
+                  )}
+                </div>
+              )}
 
               <div className="border-t border-border pt-4">
                 <div className="text-xs font-bold mb-2">Automated Triggers</div>
@@ -7973,7 +8030,7 @@ function WhatsAppComm() {
                 </div>
                 <div className="rounded-xl border border-border bg-card p-3">
                   <div className="text-[10px] uppercase font-bold text-muted-foreground">Delivery Rate</div>
-                  <div className="text-xl font-bold mt-1 text-emerald-600">99.4%</div>
+                  <div className="text-xl font-bold mt-1 text-emerald-600">{logs.length ? `${Math.round((logs.filter((l) => isWaSent(l.status)).length / logs.length) * 100)}%` : '—'}</div>
                 </div>
               </div>
             </Panel>
@@ -8011,6 +8068,22 @@ function WhatsAppComm() {
               />
             </Field>
 
+            {config.provider === 'meta_cloud' && (
+              <label className="flex items-start gap-2 rounded-xl border border-border p-3 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={useTemplate && Boolean(config.templateName)}
+                  disabled={!config.templateName}
+                  onChange={(e) => setUseTemplate(e.target.checked)}
+                  className="mt-0.5 size-4"
+                />
+                <span>
+                  <strong>Send using the booking template</strong> {config.templateName ? `"${config.templateName}"` : '(set a Template Name first)'} with sample values.
+                  <span className="block text-[10px] text-muted-foreground">Untick to send the plain text above, which only arrives if this number messaged you in the last 24 hours.</span>
+                </span>
+              </label>
+            )}
+
             <div className="rounded-xl border border-primary/20 bg-primary/5 p-3 text-xs text-muted-foreground">
               Target Gateway: <strong className="text-foreground mono">{config.apiUrl || 'No API URL configured'}</strong>
             </div>
@@ -8024,13 +8097,13 @@ function WhatsAppComm() {
           </form>
 
           {testResult && (
-            <div className="mt-5 rounded-2xl border border-emerald-300 bg-emerald-500/10 p-4 text-xs space-y-2 animate-in fade-in">
-              <div className="font-bold text-emerald-900 flex items-center gap-1.5">
-                <CheckCircle2 size={16} className="text-emerald-700" />
-                Live Dispatch Completed!
+            <div className={cx('mt-5 rounded-2xl border p-4 text-xs space-y-2 animate-in fade-in', testResult.success ? 'border-emerald-300 bg-emerald-500/10 text-emerald-900' : 'border-red-300 bg-red-500/10 text-red-900')}>
+              <div className="font-bold flex items-center gap-1.5">
+                {testResult.success ? <CheckCircle2 size={16} className="text-emerald-700" /> : <XCircle size={16} className="text-red-700" />}
+                {testResult.success ? 'Provider accepted the message' : 'Message was NOT sent'}
               </div>
-              <div className="text-emerald-800">Status: <strong>{testResult.status}</strong></div>
-              <div className="mono text-[11px] text-emerald-800 bg-emerald-100/60 p-2 rounded-lg">{testResult.details}</div>
+              <div>Status: <strong>{testResult.status}</strong></div>
+              <div className={cx('mono text-[11px] p-2 rounded-lg break-words', testResult.success ? 'bg-emerald-100/60' : 'bg-red-100/60')}>{testResult.details}</div>
             </div>
           )}
         </Panel>
@@ -8075,10 +8148,11 @@ function WhatsAppComm() {
                       <td className="px-4 py-3 max-w-[320px] text-muted-foreground truncate" title={l.message}>
                         {l.message}
                       </td>
-                      <td className="px-4 py-3">
-                        <span className={cx('rounded-lg px-2 py-0.5 text-[10px] font-bold border', String(l.status).toLowerCase().includes('delivered') ? 'bg-[#e5f5f1] text-[#167366] border-[#bce4db]' : 'bg-[#fff2dd] text-[#a96816] border-[#f5dfb8]')}>
+                      <td className="px-4 py-3 max-w-[260px]">
+                        <span className={cx('rounded-lg px-2 py-0.5 text-[10px] font-bold border', isWaSent(l.status) ? 'bg-[#e5f5f1] text-[#167366] border-[#bce4db]' : 'bg-red-50 text-red-700 border-red-200')}>
                           {l.status}
                         </span>
+                        {l.apiResponse && <div className="mt-1 text-[10px] text-muted-foreground break-words" title={l.apiResponse}>{l.apiResponse}</div>}
                       </td>
                       <td className="px-4 py-3 mono text-[10px] text-muted-foreground">
                         {new Date(l.timestamp).toLocaleString()}
