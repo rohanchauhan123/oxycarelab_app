@@ -2399,6 +2399,17 @@ function cleanField(value: unknown): string {
   return String(value ?? "").replace(/[\[\]()<>"'`\s]/g, "");
 }
 
+// The API key is never sent back to the browser: GET returns a masked copy.
+const MASK_PREFIX = "••••••";
+function maskConfig(cfg: any) {
+  if (!cfg) return cfg;
+  const key = String(cfg.apiKey || "");
+  return { ...cfg, apiKey: key ? `${MASK_PREFIX}${key.slice(-4)}` : "", hasApiKey: Boolean(key) };
+}
+function isMaskedKey(value: unknown): boolean {
+  return String(value ?? "").startsWith(MASK_PREFIX);
+}
+
 function cleanToken(token: unknown): string {
   return String(token ?? "").trim().replace(/^Bearer\s+/i, "").replace(/[\s"'`<>]/g, "");
 }
@@ -2564,7 +2575,7 @@ router.get("/whatsapp/config", async (_req, res) => {
       existing.webhookVerifyToken = `oxy_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
       await save("whatsapp_config", existing);
     }
-    return res.json(existing);
+    return res.json(maskConfig(existing));
   }
   const defaultConfig = {
     id: "cfg-main",
@@ -2584,24 +2595,27 @@ router.get("/whatsapp/config", async (_req, res) => {
 
 router.post("/whatsapp/config", async (req, res) => {
   const body = req.body;
+  const previous = (await records("whatsapp_config"))[0] as any;
   const config = {
     id: "cfg-main",
     enabled: Boolean(body.enabled),
     provider: body.provider || "custom_api",
     apiUrl: cleanUrl(body.apiUrl),
-    apiKey: cleanToken(body.apiKey),
+    // A masked or empty key from the form means "keep the saved key".
+    apiKey: !body.apiKey || isMaskedKey(body.apiKey) ? String(previous?.apiKey || "") : cleanToken(body.apiKey),
     instanceId: cleanField(body.instanceId),
     senderNumber: body.senderNumber || "",
     autoSendBooking: body.autoSendBooking !== false,
     autoSendReport: body.autoSendReport !== false,
     templateName: cleanField(body.templateName),
     templateLanguage: cleanField(body.templateLanguage) || "en",
-    webhookVerifyToken: cleanField(body.webhookVerifyToken) || `oxy_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`,
+    webhookVerifyToken: cleanField(body.webhookVerifyToken) || previous?.webhookVerifyToken || `oxy_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`,
+    webhookForwardUrl: cleanUrl(body.webhookForwardUrl),
     updatedAt: new Date().toISOString()
   };
   await save("whatsapp_config", config);
   await logAudit(body.updatedBy || "Admin Priya", "ADMIN", "UPDATE_WHATSAPP_CONFIG", "whatsapp_config", "cfg-main", { provider: config.provider, apiUrl: config.apiUrl });
-  return res.json(config);
+  return res.json(maskConfig(config));
 });
 
 // Meta webhook: Meta reports delivered / read / failed here after accepting a message.
@@ -2622,6 +2636,24 @@ router.get("/whatsapp/webhook", async (req, res) => {
 router.post("/whatsapp/webhook", async (req, res) => {
   // Always answer 200 quickly so Meta does not keep retrying.
   res.sendStatus(200);
+  // Relay the untouched payload to another system that also needs these events (e.g. the website),
+  // keeping Meta's signature header so it can still verify the request.
+  try {
+    const fwdCfg = (await records("whatsapp_config"))[0] as any;
+    const forwardUrl = cleanUrl(fwdCfg?.webhookForwardUrl);
+    if (forwardUrl) {
+      const raw: Buffer | undefined = (req as any).rawBody;
+      const sig = req.get("x-hub-signature-256");
+      fetch(forwardUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(sig ? { "X-Hub-Signature-256": sig } : {}) },
+        body: raw ? new Uint8Array(raw) : JSON.stringify(req.body),
+        signal: AbortSignal.timeout(15000),
+      }).catch(() => {});
+    }
+  } catch {
+    // forwarding is best-effort
+  }
   try {
     const statuses: any[] = [];
     for (const entry of req.body?.entry ?? []) {
@@ -2696,7 +2728,10 @@ router.post("/whatsapp/test", async (req, res) => {
   const { mobile, message, config } = req.body;
   const targetMobile = mobile || "9876543210";
   const targetMessage = message || "Hello from Oxycare Diagnostics! Your WhatsApp API integration is verified and working.";
-  const cfg = config || (await records("whatsapp_config"))[0];
+  const stored = (await records("whatsapp_config"))[0] as any;
+  const cfg = config
+    ? { ...config, apiKey: !config.apiKey || isMaskedKey(config.apiKey) ? stored?.apiKey : config.apiKey }
+    : stored;
 
   // The test button always tries to send, even if automatic messaging is switched off.
   const sampleParams = req.body.useTemplate

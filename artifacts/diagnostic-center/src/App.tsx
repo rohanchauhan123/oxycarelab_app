@@ -7682,6 +7682,7 @@ function WhatsAppComm() {
     templateName: '',
     templateLanguage: 'en',
     webhookVerifyToken: '',
+    webhookForwardUrl: '',
   });
   const [useTemplate, setUseTemplate] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -7705,7 +7706,7 @@ function WhatsAppComm() {
         fetch('/api/whatsapp/logs').then((r) => r.json()),
         fetch('/api/whatsapp/templates').then((r) => r.json()),
       ]);
-      if (cfgRes && cfgRes.id) setConfig({ templateName: '', templateLanguage: 'en', webhookVerifyToken: '', ...cfgRes });
+      if (cfgRes && cfgRes.id) setConfig({ templateName: '', templateLanguage: 'en', webhookVerifyToken: '', webhookForwardUrl: '', ...cfgRes });
       if (Array.isArray(logRes)) setLogs(logRes);
       if (Array.isArray(tplRes)) setTemplates(tplRes);
     } catch {
@@ -7970,6 +7971,13 @@ function WhatsAppComm() {
                   </Field>
                   <Field label="Verify Token">
                     <Input readOnly value={config.webhookVerifyToken || 'Save settings once to generate'} onFocus={(e) => e.target.select()} />
+                  </Field>
+                  <Field label="Also forward webhook events to (optional)">
+                    <Input
+                      value={config.webhookForwardUrl}
+                      onChange={(e) => setConfig({ ...config, webhookForwardUrl: e.target.value })}
+                      placeholder="e.g. your website's existing WhatsApp webhook URL"
+                    />
                   </Field>
                 </div>
               )}

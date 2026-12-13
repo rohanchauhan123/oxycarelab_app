@@ -28,7 +28,13 @@ app.use(
   }),
 );
 app.use(cors());
-app.use(express.json({ limit: "50mb" }));
+app.use(express.json({
+  limit: "50mb",
+  // Keep the exact bytes for the WhatsApp webhook so it can be relayed with a valid signature.
+  verify: (req, _res, buf) => {
+    if ((req as any).url?.includes("/whatsapp/webhook")) (req as any).rawBody = Buffer.from(buf);
+  },
+}));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
 app.use("/api", router);
