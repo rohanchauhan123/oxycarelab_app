@@ -2387,8 +2387,19 @@ function normalizeWaNumber(raw: unknown): string {
   return digits;
 }
 
+// Pasted values often arrive as markdown links "[url](url)", with <>, quotes or spaces.
+function cleanUrl(value: unknown): string {
+  const raw = String(value ?? "").trim();
+  const match = raw.match(/https?:\/\/[^\s\[\]()<>"']+/i);
+  return (match ? match[0] : "").replace(/\/+$/, "");
+}
+
+function cleanField(value: unknown): string {
+  return String(value ?? "").replace(/[\[\]()<>"'`\s]/g, "");
+}
+
 function cleanToken(token: unknown): string {
-  return String(token ?? "").trim().replace(/^Bearer\s+/i, "");
+  return String(token ?? "").trim().replace(/^Bearer\s+/i, "").replace(/[\s"'`<>]/g, "");
 }
 
 async function readBody(resp: globalThis.Response): Promise<{ text: string; json: any }> {
@@ -2417,8 +2428,8 @@ async function sendWhatsAppMessage(cfg: any, mobile: unknown, message: string, t
     return { ok: false, status: "Failed", details: `Invalid recipient number "${mobile}". Use a 10-digit mobile or include the country code.` };
   }
   const token = cleanToken(cfg.apiKey);
-  const instanceId = String(cfg.instanceId ?? "").trim();
-  const apiUrl = String(cfg.apiUrl ?? "").trim().replace(/\/+$/, "");
+  const instanceId = cleanField(cfg.instanceId);
+  const apiUrl = cleanUrl(cfg.apiUrl);
   const provider = String(cfg.provider || "custom_api");
   const timeout = AbortSignal.timeout(20000);
 
@@ -2457,15 +2468,16 @@ async function sendWhatsAppMessage(cfg: any, mobile: unknown, message: string, t
 
     if (provider === "meta_cloud") {
       if (!token) return { ok: false, status: "Failed", details: "Meta access token is missing (API Key field)." };
-      const url = apiUrl.includes("graph.facebook.com")
-        ? apiUrl
-        : instanceId
-          ? `https://graph.facebook.com/v21.0/${instanceId}/messages`
+      // Prefer building the URL from the Phone Number ID; it cannot be mistyped the way a pasted URL can.
+      const url = instanceId
+        ? `https://graph.facebook.com/v21.0/${instanceId}/messages`
+        : apiUrl.includes("graph.facebook.com")
+          ? apiUrl
           : "";
       if (!url) return { ok: false, status: "Failed", details: "Meta Phone Number ID is missing (Instance ID field)." };
       // Business-initiated messages (e.g. booking confirmations) must use an approved template;
       // Meta accepts free text but silently drops it unless the patient wrote to us in the last 24h.
-      const templateName = String(cfg.templateName ?? "").trim();
+      const templateName = cleanField(cfg.templateName);
       const useTemplate = Boolean(templateName && templateParams);
       const payload = useTemplate
         ? {
@@ -2475,7 +2487,7 @@ async function sendWhatsAppMessage(cfg: any, mobile: unknown, message: string, t
             type: "template",
             template: {
               name: templateName,
-              language: { code: String(cfg.templateLanguage || "en").trim() },
+              language: { code: cleanField(cfg.templateLanguage) || "en" },
               ...(templateParams!.length
                 ? { components: [{ type: "body", parameters: templateParams!.map((v) => ({ type: "text", text: templateParam(v) })) }] }
                 : {}),
@@ -2568,14 +2580,14 @@ router.post("/whatsapp/config", async (req, res) => {
     id: "cfg-main",
     enabled: Boolean(body.enabled),
     provider: body.provider || "custom_api",
-    apiUrl: body.apiUrl || "",
-    apiKey: body.apiKey || "",
-    instanceId: body.instanceId || "",
+    apiUrl: cleanUrl(body.apiUrl),
+    apiKey: cleanToken(body.apiKey),
+    instanceId: cleanField(body.instanceId),
     senderNumber: body.senderNumber || "",
     autoSendBooking: body.autoSendBooking !== false,
     autoSendReport: body.autoSendReport !== false,
-    templateName: String(body.templateName || "").trim(),
-    templateLanguage: String(body.templateLanguage || "en").trim(),
+    templateName: cleanField(body.templateName),
+    templateLanguage: cleanField(body.templateLanguage) || "en",
     updatedAt: new Date().toISOString()
   };
   await save("whatsapp_config", config);
