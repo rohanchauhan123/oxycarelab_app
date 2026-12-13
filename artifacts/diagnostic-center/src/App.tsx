@@ -7666,7 +7666,7 @@ const WA_PROVIDER_HELP: Record<string, string> = {
 
 const isWaSent = (status: unknown) => {
   const s = String(status || '').toLowerCase();
-  return s === 'sent' || s.startsWith('delivered via api');
+  return s === 'sent' || s === 'delivered' || s === 'read' || s.startsWith('delivered via api');
 };
 
 function WhatsAppComm() {
@@ -7681,6 +7681,7 @@ function WhatsAppComm() {
     autoSendReport: true,
     templateName: '',
     templateLanguage: 'en',
+    webhookVerifyToken: '',
   });
   const [useTemplate, setUseTemplate] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -7704,7 +7705,7 @@ function WhatsAppComm() {
         fetch('/api/whatsapp/logs').then((r) => r.json()),
         fetch('/api/whatsapp/templates').then((r) => r.json()),
       ]);
-      if (cfgRes && cfgRes.id) setConfig({ templateName: '', templateLanguage: 'en', ...cfgRes });
+      if (cfgRes && cfgRes.id) setConfig({ templateName: '', templateLanguage: 'en', webhookVerifyToken: '', ...cfgRes });
       if (Array.isArray(logRes)) setLogs(logRes);
       if (Array.isArray(tplRes)) setTemplates(tplRes);
     } catch {
@@ -7952,6 +7953,24 @@ function WhatsAppComm() {
                   {!config.templateName && (
                     <div className="text-[11px] font-semibold text-red-700">No template set: booking messages will be accepted by Meta but will not reach new patients.</div>
                   )}
+                </div>
+              )}
+
+              {config.provider === 'meta_cloud' && (
+                <div className="rounded-2xl border border-border bg-muted/20 p-4 space-y-3">
+                  <div>
+                    <div className="text-xs font-bold">Delivery reports (Meta webhook)</div>
+                    <p className="text-[11px] text-muted-foreground mt-1 leading-relaxed">
+                      Meta reports Delivered / Read / Failed (with the reason) only to a webhook. In Meta App Dashboard → WhatsApp → Configuration,
+                      set these two values, click Verify and save, then subscribe to the <strong>messages</strong> field.
+                    </p>
+                  </div>
+                  <Field label="Callback URL">
+                    <Input readOnly value={`${window.location.origin}/api/whatsapp/webhook`} onFocus={(e) => e.target.select()} />
+                  </Field>
+                  <Field label="Verify Token">
+                    <Input readOnly value={config.webhookVerifyToken || 'Save settings once to generate'} onFocus={(e) => e.target.select()} />
+                  </Field>
                 </div>
               )}
 

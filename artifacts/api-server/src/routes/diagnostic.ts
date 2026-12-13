@@ -2010,6 +2010,7 @@ router.post("/appointments", async (req, res) => {
       message: msgText,
       status: waStatus,
       apiResponse: waResponse,
+      messageId: waResult.messageId,
       timestamp: new Date().toISOString()
     };
     await db.insert(diagnosticRecordsTable).values({ id: `whatsapp_log:${waLog.id}`, entity: "whatsapp_log", payload: waLog });
@@ -2377,7 +2378,7 @@ router.get("/patient-portal/bookings", async (req, res) => {
 // and success is decided from the provider's actual response (several providers
 // answer HTTP 200 with an error in the body), never assumed.
 // ---------------------------------------------------------------------------
-type WaResult = { ok: boolean; status: string; details: string };
+type WaResult = { ok: boolean; status: string; details: string; messageId?: string };
 
 function normalizeWaNumber(raw: unknown): string {
   let digits = String(raw ?? "").replace(/\D/g, "");
@@ -2504,8 +2505,8 @@ async function sendWhatsAppMessage(cfg: any, mobile: unknown, message: string, t
       const id = json?.messages?.[0]?.id;
       if (resp.ok && id) {
         return useTemplate
-          ? { ok: true, status: "Sent", details: `Meta accepted template "${templateName}" (id ${id})` }
-          : { ok: true, status: "Sent", details: `Meta accepted plain text (id ${id}). Plain text is ONLY delivered if this number messaged you in the last 24 hours. Set a Template Name for booking messages.` };
+          ? { ok: true, status: "Sent", messageId: id, details: `Meta accepted template "${templateName}" (id ${id}). Waiting for delivery report from Meta webhook.` }
+          : { ok: true, status: "Sent", messageId: id, details: `Meta accepted plain text (id ${id}). Plain text is ONLY delivered if this number messaged you in the last 24 hours. Set a Template Name for booking messages.` };
       }
       const err = json?.error;
       const extra = err?.error_data?.details ? ` (${err.error_data.details})` : "";
@@ -2557,7 +2558,14 @@ async function sendWhatsAppMessage(cfg: any, mobile: unknown, message: string, t
 // WhatsApp Notifications & Communication Center
 router.get("/whatsapp/config", async (_req, res) => {
   const configs = await records("whatsapp_config");
-  if (configs.length > 0) return res.json(configs[0]);
+  if (configs.length > 0) {
+    const existing = configs[0] as any;
+    if (!existing.webhookVerifyToken) {
+      existing.webhookVerifyToken = `oxy_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+      await save("whatsapp_config", existing);
+    }
+    return res.json(existing);
+  }
   const defaultConfig = {
     id: "cfg-main",
     enabled: true,
@@ -2588,11 +2596,69 @@ router.post("/whatsapp/config", async (req, res) => {
     autoSendReport: body.autoSendReport !== false,
     templateName: cleanField(body.templateName),
     templateLanguage: cleanField(body.templateLanguage) || "en",
+    webhookVerifyToken: cleanField(body.webhookVerifyToken) || `oxy_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`,
     updatedAt: new Date().toISOString()
   };
   await save("whatsapp_config", config);
   await logAudit(body.updatedBy || "Admin Priya", "ADMIN", "UPDATE_WHATSAPP_CONFIG", "whatsapp_config", "cfg-main", { provider: config.provider, apiUrl: config.apiUrl });
   return res.json(config);
+});
+
+// Meta webhook: Meta reports delivered / read / failed here after accepting a message.
+// Configure in Meta App Dashboard > WhatsApp > Configuration:
+//   Callback URL = https://<your-domain>/api/whatsapp/webhook, Verify token = value shown in WhatsApp Comm,
+//   then subscribe to the "messages" field.
+router.get("/whatsapp/webhook", async (req, res) => {
+  const mode = String(req.query["hub.mode"] ?? "");
+  const token = String(req.query["hub.verify_token"] ?? "");
+  const challenge = String(req.query["hub.challenge"] ?? "");
+  const cfg = (await records("whatsapp_config"))[0] as any;
+  if (mode === "subscribe" && cfg?.webhookVerifyToken && token === cfg.webhookVerifyToken) {
+    return res.status(200).type("text/plain").send(challenge);
+  }
+  return res.sendStatus(403);
+});
+
+router.post("/whatsapp/webhook", async (req, res) => {
+  // Always answer 200 quickly so Meta does not keep retrying.
+  res.sendStatus(200);
+  try {
+    const statuses: any[] = [];
+    for (const entry of req.body?.entry ?? []) {
+      for (const change of entry?.changes ?? []) {
+        for (const st of change?.value?.statuses ?? []) statuses.push(st);
+      }
+    }
+    if (!statuses.length) return;
+    const logs = await records("whatsapp_log");
+    const rank: Record<string, number> = { sent: 1, delivered: 2, read: 3, failed: 4 };
+    for (const st of statuses) {
+      const log = logs.find((l: any) => l.messageId && l.messageId === st.id) as any;
+      if (!log) continue;
+      const current = rank[String(log.deliveryState || "")] ?? 0;
+      const next = rank[String(st.status)] ?? 0;
+      if (next < current) continue; // webhooks can arrive out of order
+      const when = st.timestamp ? new Date(Number(st.timestamp) * 1000).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "";
+      log.deliveryState = st.status;
+      if (st.status === "failed") {
+        const e = st.errors?.[0] ?? {};
+        log.status = "Failed";
+        log.apiResponse = `Meta delivery failed${e.code ? ` (code ${e.code})` : ""}: ${e.title || e.message || "unknown"}${e.error_data?.details ? ` – ${e.error_data.details}` : ""}`;
+      } else if (st.status === "delivered") {
+        log.status = "Delivered";
+        log.apiResponse = `Delivered to patient's phone ${when}`.trim();
+      } else if (st.status === "read") {
+        log.status = "Read";
+        log.apiResponse = `Read by patient ${when}`.trim();
+      } else if (st.status === "sent") {
+        log.apiResponse = `Sent by Meta ${when}, waiting for delivery`.trim();
+      }
+      log.updatedAt = new Date().toISOString();
+      await save("whatsapp_log", log);
+    }
+  } catch (err) {
+    // Response already sent; nothing else to do.
+  }
 });
 
 router.get("/whatsapp/templates", async (_req, res) => res.json(await records("whatsapp_template")));
@@ -2618,6 +2684,7 @@ router.post("/whatsapp/send", async (req, res) => {
     message: message || "System update delivered.",
     status,
     apiResponse,
+    messageId: result.messageId,
     timestamp: new Date().toISOString(),
   };
   await db.insert(diagnosticRecordsTable).values({ id: `whatsapp_log:${newLog.id}`, entity: "whatsapp_log", payload: newLog });
@@ -2647,6 +2714,7 @@ router.post("/whatsapp/test", async (req, res) => {
     message: targetMessage,
     status: liveStatus,
     apiResponse: details,
+    messageId: result.messageId,
     timestamp: new Date().toISOString()
   };
   await db.insert(diagnosticRecordsTable).values({ id: `whatsapp_log:${logEntry.id}`, entity: "whatsapp_log", payload: logEntry });
