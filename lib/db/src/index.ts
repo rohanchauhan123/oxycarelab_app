@@ -14,7 +14,8 @@ function findEntityAndId(condition: any): { entity?: string; id?: string } {
   const knownEntities = new Set([
     "appointment", "patient", "test", "package", "slot", "doctor", "agent",
     "branch", "lab", "activity", "user", "payment", "report", "whatsapp_template",
-    "whatsapp_log", "audit_log", "doctor_price", "ledger", "notification", "partner_lab"
+    "whatsapp_log", "audit_log", "doctor_price", "ledger", "notification", "partner_lab",
+    "whatsapp_config", "file", "otp", "portal_session"
   ]);
   let entity: string | undefined;
   let id: string | undefined;

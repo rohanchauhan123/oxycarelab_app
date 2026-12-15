@@ -271,6 +271,22 @@ function statusTone(status = '') {
   return 'bg-[#e9f0f5] text-[#536675] border border-[#d2dfa8]';
 }
 function titleCase(value = '') { return value.replace(/_/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase()); }
+
+// The API returns { whatsapp: { ok, details } } when an action also messaged the patient.
+function toastWhatsApp(result: { ok: boolean; details?: string } | null | undefined, label: string) {
+  if (!result) return;
+  if (result.ok) toast.success(`${label} sent to the patient on WhatsApp`);
+  else toast.error(`WhatsApp ${label.toLowerCase()} not sent: ${result.details || 'unknown error'}`, { duration: 10000 });
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read the file'));
+    reader.readAsDataURL(file);
+  });
+}
 function formatDateTime(value?: string | null) {
   if (!value) return '—';
   const date = new Date(value);
@@ -1567,7 +1583,9 @@ function AppointmentRow({
         body: JSON.stringify({ status: newStatus }),
       });
       if (!res.ok) throw new Error();
+      const data = await res.json().catch(() => ({}));
       toast.success(`Status updated to ${newStatus}`);
+      toastWhatsApp(data.whatsapp, 'Cancellation message');
       queryClient.invalidateQueries({ queryKey: getListAppointmentsQueryKey() });
       queryClient.invalidateQueries({ queryKey: getGetDashboardSummaryQueryKey() });
       onChange?.();
@@ -2023,8 +2041,9 @@ function EditAppointmentModal({
         throw new Error(err.error || 'Could not update appointment');
       }
 
-      const updated = await res.json();
+      const { whatsapp, ...updated } = await res.json();
       toast.success(`Appointment ${appointment.id} updated successfully!`);
+      toastWhatsApp(whatsapp, 'Cancellation message');
       onSaved(updated);
       onClose();
     } catch (err: any) {
@@ -2601,6 +2620,9 @@ function AppointmentDetailPage({ params, currentUser }: { params: { id: string }
   const [loading, setLoading] = useState(true);
   const [uploadingDoc, setUploadingDoc] = useState<'prescription' | 'invoice' | 'report' | null>(null);
   const [fileName, setFileName] = useState('');
+  const [docFile, setDocFile] = useState<File | null>(null);
+  const [sendDocOnWhatsApp, setSendDocOnWhatsApp] = useState(true);
+  const [uploadBusy, setUploadBusy] = useState(false);
   const [viewingParams, setViewingParams] = useState<{ testName: string; testCode?: string; parameters: TestParameter[] } | null>(null);
   const [showEditModal, setShowEditModal] = useState(false);
   const [showShare, setShowShare] = useState(false);
@@ -2668,33 +2690,51 @@ function AppointmentDetailPage({ params, currentUser }: { params: { id: string }
         body: JSON.stringify({ status: newStatus }),
       });
       if (!res.ok) throw new Error();
+      const data = await res.json().catch(() => ({}));
       toast.success(`Status updated to ${newStatus}`);
+      toastWhatsApp(data.whatsapp, 'Cancellation message');
       loadAppointment();
     } catch {
       toast.error('Failed to update status');
     }
   };
 
+  const closeUpload = () => {
+    setUploadingDoc(null);
+    setFileName('');
+    setDocFile(null);
+    setSendDocOnWhatsApp(true);
+  };
+
   const handleUploadDoc = async (e: FormEvent) => {
     e.preventDefault();
     if (!uploadingDoc) return;
+    if (!docFile) { toast.error('Please choose a PDF file'); return; }
+    if (docFile.size > 15 * 1024 * 1024) { toast.error('The file is larger than 15 MB'); return; }
+    setUploadBusy(true);
     try {
+      const fileData = await readFileAsDataUrl(docFile);
       const res = await fetch(`/api/appointments/${params.id}/documents`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           documentType: uploadingDoc,
-          fileName: fileName || `${uploadingDoc}_${params.id}.pdf`,
-          fileUrl: `https://example.com/docs/${params.id}-${uploadingDoc}.pdf`,
+          fileName: fileName.trim() || docFile.name,
+          mimeType: docFile.type,
+          fileData,
+          sendWhatsApp: uploadingDoc === 'prescription' ? false : sendDocOnWhatsApp,
         }),
       });
-      if (!res.ok) throw new Error();
-      toast.success(`${titleCase(uploadingDoc)} attached successfully! Status updated.`);
-      setUploadingDoc(null);
-      setFileName('');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Document upload failed');
+      toast.success(`${titleCase(uploadingDoc)} uploaded successfully!`);
+      toastWhatsApp(data.whatsapp, uploadingDoc === 'report' ? 'Report' : 'Invoice');
+      closeUpload();
       loadAppointment();
-    } catch {
-      toast.error('Document upload failed');
+    } catch (err: any) {
+      toast.error(err.message || 'Document upload failed');
+    } finally {
+      setUploadBusy(false);
     }
   };
 
@@ -3049,20 +3089,43 @@ function AppointmentDetailPage({ params, currentUser }: { params: { id: string }
       </ModalPortal>
 
       {/* Upload Doc Modal */}
-      <ModalPortal isOpen={!!uploadingDoc} onClose={() => setUploadingDoc(null)} maxWidth="max-w-md">
+      <ModalPortal isOpen={!!uploadingDoc} onClose={closeUpload} maxWidth="max-w-md">
         <div className="flex shrink-0 items-center justify-between border-b border-border p-5 pb-3 bg-card">
           <h3 className="text-lg font-bold">Attach {uploadingDoc ? titleCase(uploadingDoc) : ''} Document</h3>
-          <button onClick={() => setUploadingDoc(null)} className="grid size-8 place-items-center rounded-xl hover:bg-muted text-muted-foreground"><X size={16} /></button>
+          <button onClick={closeUpload} className="grid size-8 place-items-center rounded-xl hover:bg-muted text-muted-foreground"><X size={16} /></button>
         </div>
         <form onSubmit={handleUploadDoc} className="flex flex-col min-h-0 flex-1 overflow-hidden">
-          <div className="p-5 flex-1 overflow-y-auto">
-            <Field label="File Name / Reference">
-              <Input value={fileName} onChange={(e) => setFileName(e.target.value)} placeholder={`${uploadingDoc}_${apt.id}.pdf`} />
+          <div className="p-5 flex-1 overflow-y-auto space-y-4">
+            <Field label="File (PDF, JPG or PNG, up to 15 MB) *">
+              <Input
+                type="file"
+                accept="application/pdf,image/jpeg,image/png"
+                onChange={(e) => setDocFile(e.target.files?.[0] || null)}
+                className="pt-1.5"
+                required
+              />
             </Field>
+            <Field label="File name shown to the patient (optional)">
+              <Input value={fileName} onChange={(e) => setFileName(e.target.value)} placeholder={docFile?.name || `${uploadingDoc}_${apt.id}.pdf`} />
+            </Field>
+            {uploadingDoc !== 'prescription' && (
+              <label className="flex items-start gap-2 rounded-xl border border-border p-3 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sendDocOnWhatsApp}
+                  onChange={(e) => setSendDocOnWhatsApp(e.target.checked)}
+                  className="mt-0.5 size-4"
+                />
+                <span>
+                  <strong>Send this {uploadingDoc} to the patient on WhatsApp</strong>
+                  <span className="block text-[10px] text-muted-foreground">The PDF goes to {apt.mobile} as a WhatsApp document.</span>
+                </span>
+              </label>
+            )}
           </div>
           <div className="flex shrink-0 justify-end gap-2 p-4 border-t border-border bg-muted/20">
-            <Button type="button" variant="secondary" onClick={() => setUploadingDoc(null)}>Cancel</Button>
-            <Button type="submit">Upload & Confirm</Button>
+            <Button type="button" variant="secondary" onClick={closeUpload}>Cancel</Button>
+            <Button type="submit" disabled={uploadBusy}>{uploadBusy ? 'Uploading...' : 'Upload & Confirm'}</Button>
           </div>
         </form>
       </ModalPortal>
@@ -7664,6 +7727,15 @@ const WA_PROVIDER_HELP: Record<string, string> = {
   custom_api: 'Custom API: we POST JSON { to, phone, message, body, token, instance_id } with Authorization: Bearer <key>. A response with error / success:false counts as failed.',
 };
 
+const WA_TEMPLATE_EVENTS = [
+  { key: 'booking', label: 'Booking confirmed', when: 'New booking, fully paid' },
+  { key: 'paymentPending', label: 'Booking, payment pending', when: 'New booking with balance due' },
+  { key: 'cancellation', label: 'Booking cancelled', when: 'Status changed to Cancelled' },
+  { key: 'report', label: 'Report ready (PDF)', when: 'Report uploaded' },
+  { key: 'invoice', label: 'Invoice (PDF)', when: 'Invoice uploaded' },
+  { key: 'otp', label: 'Login OTP', when: 'Patient portal login' },
+];
+
 const isWaSent = (status: unknown) => {
   const s = String(status || '').toLowerCase();
   return s === 'sent' || s === 'delivered' || s === 'read' || s.startsWith('delivered via api');
@@ -7679,12 +7751,13 @@ function WhatsAppComm() {
     senderNumber: '',
     autoSendBooking: true,
     autoSendReport: true,
-    templateName: '',
-    templateLanguage: 'en',
+    autoSendInvoice: true,
+    autoSendCancellation: true,
+    templates: {} as Record<string, { name: string; language: string }>,
     webhookVerifyToken: '',
     webhookForwardUrl: '',
   });
-  const [useTemplate, setUseTemplate] = useState(true);
+  const [testEvent, setTestEvent] = useState('booking');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [showKey, setShowKey] = useState(false);
@@ -7706,7 +7779,7 @@ function WhatsAppComm() {
         fetch('/api/whatsapp/logs').then((r) => r.json()),
         fetch('/api/whatsapp/templates').then((r) => r.json()),
       ]);
-      if (cfgRes && cfgRes.id) setConfig({ templateName: '', templateLanguage: 'en', webhookVerifyToken: '', webhookForwardUrl: '', ...cfgRes });
+      if (cfgRes && cfgRes.id) setConfig({ webhookVerifyToken: '', webhookForwardUrl: '', autoSendInvoice: true, autoSendCancellation: true, templates: {}, ...cfgRes });
       if (Array.isArray(logRes)) setLogs(logRes);
       if (Array.isArray(tplRes)) setTemplates(tplRes);
     } catch {
@@ -7753,7 +7826,7 @@ function WhatsAppComm() {
           mobile: testMobile,
           message: testMessage,
           config,
-          useTemplate: config.provider === 'meta_cloud' && useTemplate && Boolean(config.templateName),
+          testEvent: config.provider === 'meta_cloud' ? testEvent : '',
         }),
       });
       const data = await res.json();
@@ -7928,32 +8001,34 @@ function WhatsAppComm() {
               {config.provider === 'meta_cloud' && (
                 <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-3">
                   <div>
-                    <div className="text-xs font-bold text-amber-900">Booking confirmation template (required by Meta)</div>
+                    <div className="text-xs font-bold text-amber-900">Approved Meta templates for each message</div>
                     <p className="text-[11px] text-amber-900/80 mt-1 leading-relaxed">
-                      Meta only delivers plain text to patients who messaged you in the last 24 hours. Booking messages are sent with this approved
-                      UTILITY template. Its body must have exactly 6 variables in this order: {'{{1}}'} patient name, {'{{2}}'} booking ID,
-                      {' {{3}}'} tests, {'{{4}}'} collection date &amp; time, {'{{5}}'} total amount, {'{{6}}'} balance due.
+                      Meta only delivers plain text to patients who messaged you in the last 24 hours, so every automatic message uses an approved
+                      template. Names and language codes must match WhatsApp Manager exactly. The CRM fills in each template's variables in the
+                      order it was approved with, so change a name here only to a template with the same variables.
                     </p>
                   </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <Field label="Template Name (exactly as approved)">
-                      <Input
-                        value={config.templateName}
-                        onChange={(e) => setConfig({ ...config, templateName: e.target.value })}
-                        placeholder="e.g. booking_confirmation"
-                      />
-                    </Field>
-                    <Field label="Template Language Code">
-                      <Input
-                        value={config.templateLanguage}
-                        onChange={(e) => setConfig({ ...config, templateLanguage: e.target.value })}
-                        placeholder="en"
-                      />
-                    </Field>
+                  <div className="space-y-2">
+                    {WA_TEMPLATE_EVENTS.map((ev) => {
+                      const current = config.templates?.[ev.key] || { name: '', language: '' };
+                      const update = (patch: Partial<{ name: string; language: string }>) =>
+                        setConfig({ ...config, templates: { ...config.templates, [ev.key]: { ...current, ...patch } } });
+                      return (
+                        <div key={ev.key} className="grid gap-2 sm:grid-cols-[1.1fr_1.4fr_0.6fr] items-end rounded-xl border border-amber-200 bg-white/70 p-2.5">
+                          <div className="text-[11px]">
+                            <div className="font-bold text-amber-950">{ev.label}</div>
+                            <div className="text-amber-900/70">{ev.when}</div>
+                          </div>
+                          <Field label="Template name">
+                            <Input value={current.name} onChange={(e) => update({ name: e.target.value })} />
+                          </Field>
+                          <Field label="Language">
+                            <Input value={current.language} onChange={(e) => update({ language: e.target.value })} />
+                          </Field>
+                        </div>
+                      );
+                    })}
                   </div>
-                  {!config.templateName && (
-                    <div className="text-[11px] font-semibold text-red-700">No template set: booking messages will be accepted by Meta but will not reach new patients.</div>
-                  )}
                 </div>
               )}
 
@@ -8006,10 +8081,35 @@ function WhatsAppComm() {
                     />
                     <div>
                       <div className="font-semibold">Auto-send Ready Reports</div>
-                      <div className="text-[10px] text-muted-foreground">Sends PDF download link when status becomes Report Ready</div>
+                      <div className="text-[10px] text-muted-foreground">Sends the report PDF on WhatsApp when it is uploaded</div>
+                    </div>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-xl border border-border p-3 text-xs cursor-pointer hover:bg-muted/20">
+                    <input
+                      type="checkbox"
+                      checked={config.autoSendInvoice}
+                      onChange={(e) => setConfig({ ...config, autoSendInvoice: e.target.checked })}
+                      className="size-4 rounded border-border text-primary cursor-pointer"
+                    />
+                    <div>
+                      <div className="font-semibold">Auto-send Invoices</div>
+                      <div className="text-[10px] text-muted-foreground">Sends the invoice PDF on WhatsApp when it is uploaded</div>
+                    </div>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-xl border border-border p-3 text-xs cursor-pointer hover:bg-muted/20">
+                    <input
+                      type="checkbox"
+                      checked={config.autoSendCancellation}
+                      onChange={(e) => setConfig({ ...config, autoSendCancellation: e.target.checked })}
+                      className="size-4 rounded border-border text-primary cursor-pointer"
+                    />
+                    <div>
+                      <div className="font-semibold">Auto-send Cancellations</div>
+                      <div className="text-[10px] text-muted-foreground">Tells the patient when a booking is marked Cancelled</div>
                     </div>
                   </label>
                 </div>
+                <p className="text-[10px] text-muted-foreground mt-2">Patient portal login OTPs are always sent on WhatsApp.</p>
               </div>
 
               <div className="flex justify-end gap-3 pt-3 border-t border-border">
@@ -8096,19 +8196,20 @@ function WhatsAppComm() {
             </Field>
 
             {config.provider === 'meta_cloud' && (
-              <label className="flex items-start gap-2 rounded-xl border border-border p-3 text-xs cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={useTemplate && Boolean(config.templateName)}
-                  disabled={!config.templateName}
-                  onChange={(e) => setUseTemplate(e.target.checked)}
-                  className="mt-0.5 size-4"
-                />
-                <span>
-                  <strong>Send using the booking template</strong> {config.templateName ? `"${config.templateName}"` : '(set a Template Name first)'} with sample values.
-                  <span className="block text-[10px] text-muted-foreground">Untick to send the plain text above, which only arrives if this number messaged you in the last 24 hours.</span>
-                </span>
-              </label>
+              <Field label="Message to test">
+                <select
+                  value={testEvent}
+                  onChange={(e) => setTestEvent(e.target.value)}
+                  className="h-10 w-full rounded-xl border border-input bg-background px-3 text-xs"
+                >
+                  {WA_TEMPLATE_EVENTS.map((ev) => (
+                    <option key={ev.key} value={ev.key}>
+                      {ev.label} ({config.templates?.[ev.key]?.name || 'not set'}), sample values
+                    </option>
+                  ))}
+                  <option value="">Plain text above (only arrives if this number messaged you in the last 24 hours)</option>
+                </select>
+              </Field>
             )}
 
             <div className="rounded-xl border border-primary/20 bg-primary/5 p-3 text-xs text-muted-foreground">
@@ -8367,6 +8468,9 @@ function PatientPortalDocLink({ href, label }: { href: string | null; label: str
 
 function PatientPortal() {
   const [mobile, setMobile] = useState('');
+  const [otpSentTo, setOtpSentTo] = useState('');
+  const [otp, setOtp] = useState('');
+  const [resendIn, setResendIn] = useState(0);
   const [submittedMobile, setSubmittedMobile] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -8377,17 +8481,57 @@ function PatientPortal() {
   const [bookings, setBookings] = useState<any[]>([]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  const handleLookup = async (e: FormEvent) => {
-    e.preventDefault();
+  useEffect(() => {
+    if (resendIn <= 0) return;
+    const t = setTimeout(() => setResendIn((n) => n - 1), 1000);
+    return () => clearTimeout(t);
+  }, [resendIn]);
+
+  const requestOtp = async (e?: FormEvent) => {
+    e?.preventDefault();
     const trimmed = mobile.trim();
-    if (trimmed.length < 8) {
-      setError('Please enter your valid registered mobile number.');
+    if (trimmed.length !== 10) {
+      setError('Please enter your 10-digit registered mobile number.');
       return;
     }
     setLoading(true);
     setError('');
     try {
-      const res = await fetch(`/api/patient-portal/bookings?mobile=${encodeURIComponent(trimmed)}`);
+      const res = await fetch('/api/patient-portal/otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: trimmed }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not send the OTP. Please try again.');
+      setOtpSentTo(data.sentTo || trimmed);
+      setOtp('');
+      setResendIn(60);
+    } catch (err: any) {
+      setError(err.message || 'Could not send the OTP. Please try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLookup = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = mobile.trim();
+    if (otp.length !== 6) {
+      setError('Please enter the 6-digit OTP sent on WhatsApp.');
+      return;
+    }
+    setLoading(true);
+    setError('');
+    try {
+      const vRes = await fetch('/api/patient-portal/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: trimmed, code: otp }),
+      });
+      const vData = await vRes.json().catch(() => ({}));
+      if (!vRes.ok) throw new Error(vData.error || 'Could not verify the OTP.');
+      const res = await fetch('/api/patient-portal/bookings', { headers: { 'x-portal-token': vData.token } });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
       setPatientName(data.patientName || '');
@@ -8409,6 +8553,8 @@ function PatientPortal() {
   };
 
   const changeNumber = () => {
+    setOtpSentTo('');
+    setOtp('');
     setSubmittedMobile('');
     setBookings([]);
     setPatientName('');
@@ -8438,24 +8584,58 @@ function PatientPortal() {
         {!submittedMobile ? (
           <Panel className="p-6">
             <h1 className="text-xl font-bold text-foreground mb-1">View Your Bookings</h1>
-            <p className="text-sm text-muted-foreground mb-5">Enter your registered mobile number to see your appointments, status, payments, and reports.</p>
-            <form onSubmit={handleLookup} className="space-y-4">
-              <Field label="Registered Mobile Number *">
-                <Input
-                  value={mobile}
-                  onChange={(e) => setMobile(e.target.value.replace(/\D/g, '').slice(0, 10))}
-                  placeholder="e.g. 9876543210"
-                  inputMode="numeric"
-                  maxLength={10}
-                  required
-                />
-              </Field>
-              {error && <div className="text-xs font-semibold text-destructive">{error}</div>}
-              <Button type="submit" disabled={loading} className="w-full justify-center">
-                {loading ? 'Checking...' : 'View My Bookings'}
-              </Button>
-            </form>
-            <p className="text-[11px] text-muted-foreground mt-4 text-center">OTP verification will be added here soon for added security.</p>
+            <p className="text-sm text-muted-foreground mb-5">Enter your registered mobile number. We will send a one-time code on WhatsApp to confirm it is you.</p>
+            {!otpSentTo ? (
+              <form onSubmit={requestOtp} className="space-y-4">
+                <Field label="Registered Mobile Number *">
+                  <Input
+                    value={mobile}
+                    onChange={(e) => setMobile(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                    placeholder="e.g. 9876543210"
+                    inputMode="numeric"
+                    maxLength={10}
+                    required
+                  />
+                </Field>
+                {error && <div className="text-xs font-semibold text-destructive">{error}</div>}
+                <Button type="submit" disabled={loading} className="w-full justify-center">
+                  {loading ? 'Sending OTP...' : 'Send OTP on WhatsApp'}
+                </Button>
+              </form>
+            ) : (
+              <form onSubmit={handleLookup} className="space-y-4">
+                <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-900">
+                  OTP sent on WhatsApp to <strong className="mono">{otpSentTo}</strong>. It is valid for 10 minutes.
+                </div>
+                <Field label="Enter 6-digit OTP *">
+                  <Input
+                    value={otp}
+                    onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="------"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    autoFocus
+                    required
+                  />
+                </Field>
+                {error && <div className="text-xs font-semibold text-destructive">{error}</div>}
+                <Button type="submit" disabled={loading} className="w-full justify-center">
+                  {loading ? 'Verifying...' : 'Verify & View My Bookings'}
+                </Button>
+                <div className="flex items-center justify-between text-xs">
+                  <button type="button" onClick={changeNumber} className="font-semibold text-muted-foreground hover:text-foreground">Change number</button>
+                  <button
+                    type="button"
+                    onClick={() => requestOtp()}
+                    disabled={resendIn > 0 || loading}
+                    className="font-semibold text-primary disabled:text-muted-foreground"
+                  >
+                    {resendIn > 0 ? `Resend OTP in ${resendIn}s` : 'Resend OTP'}
+                  </button>
+                </div>
+              </form>
+            )}
           </Panel>
         ) : (
           <div className="space-y-4">

@@ -1,4 +1,5 @@
 import { Router, type IRouter, type Request, type Response } from "express";
+import crypto from "node:crypto";
 import { and, eq, or } from "drizzle-orm";
 import { db, diagnosticRecordsTable } from "@workspace/db";
 import {
@@ -45,7 +46,10 @@ type Entity =
   | "doctor_price"
   | "ledger"
   | "notification"
-  | "partner_lab";
+  | "partner_lab"
+  | "file"
+  | "otp"
+  | "portal_session";
 
 const router: IRouter = Router();
 let seedPromise: Promise<void> | undefined;
@@ -1986,34 +1990,9 @@ router.post("/appointments", async (req, res) => {
   if (body.sendWhatsApp) {
     const configs = await records("whatsapp_config");
     const waConfig = configs[0] as any;
-    const collMsg = paymentCollectedBy === "Partner" ? "Payment Handled by Partner" : "Payment Collected by Oxycare Diagnostics";
-    const msgText = `Namaste ${patient.name}! Your booking #${appointment.id} for ${primaryTestName} is confirmed at Oxycare Diagnostics (${appointment.bookingType}). Sample collection: ${appointment.collectionDate}, ${appointment.timeSlot}. Total: ₹${totalPrice}, Advance: ₹${advancePayment}, Balance Due: ₹${remainingAmount} (${collMsg}).`;
-
-    // Order must match the approved template's {{1}}..{{6}} variables.
-    const waResult = await sendWhatsAppMessage(waConfig, patient.mobile, msgText, [
-      patient.name,
-      appointment.id,
-      primaryTestName,
-      `${appointment.collectionDate || ""} ${appointment.timeSlot || ""}`.trim(),
-      `₹${totalPrice}`,
-      `₹${remainingAmount}`,
-    ]);
-    whatsappResult = waResult;
-    const waStatus = waResult.status;
-    const waResponse = waResult.details;
-
-    const waLog = {
-      id: uid("log"),
-      patientName: patient.name,
-      mobile: patient.mobile,
-      type: "Booking Confirmation",
-      message: msgText,
-      status: waStatus,
-      apiResponse: waResponse,
-      messageId: waResult.messageId,
-      timestamp: new Date().toISOString()
-    };
-    await db.insert(diagnosticRecordsTable).values({ id: `whatsapp_log:${waLog.id}`, entity: "whatsapp_log", payload: waLog });
+    // Fully paid: booking_created_. Balance still due: payment_pending (same 10 variables).
+    const msg = bookingMessage(waConfig, appointment);
+    whatsappResult = await sendAndLogWhatsApp(waConfig, appointment.patientName, patient.mobile, msg);
   }
 
   await logAudit(String(body.createdBy || "Staff User"), "FRONTDESK", "APPOINTMENT_CREATE", "appointment", appointment.id, appointment);
@@ -2083,15 +2062,29 @@ router.patch("/appointments/:id", async (req, res) => {
 
   await save("appointment", updated);
   await logAudit(String(body.updatedBy || "Ops Staff"), "FRONTDESK", "EDIT_APPOINTMENT", "appointment", req.params.id, updated);
-  return res.json(updated);
+  const whatsapp = item.status !== "Cancelled" && updated.status === "Cancelled" ? await notifyCancellation(updated) : null;
+  return res.json({ ...updated, whatsapp });
 });
 
 router.post("/appointments/:id/documents", async (req, res) => {
   const item = await record("appointment", req.params.id);
   if (!item) return res.status(404).json({ error: "Appointment not found." });
 
-  const { documentType, fileName, fileUrl } = req.body;
-  const docUrl = fileUrl || `https://example.com/docs/${req.params.id}-${documentType || "doc"}.pdf`;
+  const { documentType, fileName, fileUrl, fileData, mimeType } = req.body;
+  if (!["prescription", "invoice", "report"].includes(String(documentType))) {
+    return res.status(400).json({ error: "Unknown document type." });
+  }
+  let docUrl = "";
+  let docName = safeFileName(fileName, `${documentType}_${item.id}.pdf`);
+  if (fileData) {
+    const stored = await storeFile(req, String(fileData), docName, mimeType, { appointmentId: item.id, documentType });
+    if ("error" in stored) return res.status(400).json({ error: stored.error });
+    docUrl = stored.url;
+  } else if (/^https?:\/\//i.test(String(fileUrl || "")) && !/example\.com/i.test(String(fileUrl))) {
+    docUrl = String(fileUrl);
+  } else {
+    return res.status(400).json({ error: "Please choose a PDF file to upload." });
+  }
 
   let newStatus = item.status;
   let reportStatus = item.reportStatus;
@@ -2123,7 +2116,19 @@ router.post("/appointments/:id/documents", async (req, res) => {
 
   await save("appointment", updated);
   await logAudit("Staff", "FRONTDESK", "UPLOAD_DOCUMENT", "appointment", req.params.id, { documentType, docUrl, newStatus });
-  return res.json(updated);
+
+  // Send the uploaded report / invoice to the patient as a WhatsApp PDF.
+  let whatsapp: WaResult | null = null;
+  const sendFlag = req.body.sendWhatsApp;
+  if (documentType === "report" || documentType === "invoice") {
+    const waConfig = (await records("whatsapp_config"))[0] as any;
+    const auto = documentType === "report" ? waConfig?.autoSendReport !== false : waConfig?.autoSendInvoice !== false;
+    if (sendFlag === true || (sendFlag !== false && auto)) {
+      const msg = documentMessage(waConfig, updated, documentType, docUrl, docName);
+      whatsapp = await sendAndLogWhatsApp(waConfig, item.patientName, item.mobile, msg);
+    }
+  }
+  return res.json({ ...updated, whatsapp });
 });
 
 router.patch("/appointments/:id/status", async (req, res) => {
@@ -2150,7 +2155,8 @@ router.patch("/appointments/:id/status", async (req, res) => {
   }
 
   await logAudit("Ops Staff", "FRONTDESK", "UPDATE_STATUS", "appointment", req.params.id, { from: oldStatus, to: newStatus });
-  return res.json(updated);
+  const whatsapp = newStatus === "Cancelled" && oldStatus !== "Cancelled" ? await notifyCancellation(updated) : null;
+  return res.json({ ...updated, whatsapp });
 });
 
 router.patch("/appointments/:id/payment", async (req, res) => {
@@ -2306,23 +2312,108 @@ router.post("/patients", async (req, res) => {
   return res.status(201).json(CreatePatientResponse.parse(patient));
 });
 
-// Patient Self-Service Portal — lookup by registered mobile number.
-// NOTE: this is an intentionally lightweight, unauthenticated lookup (mobile number only),
-// as requested for the initial rollout. OTP verification is planned as a follow-up before
-// this is exposed on a public domain, since anyone who knows a patient's mobile number can
-// currently view their booking/report history through this endpoint.
-router.get("/patient-portal/bookings", async (req, res) => {
-  const mobile = String(req.query.mobile || "").trim();
-  if (!mobile || mobile.length < 8) {
-    return res.status(400).json({ error: "A valid registered mobile number is required." });
+// Patient Self-Service Portal. The patient proves they own the mobile number with a WhatsApp OTP
+// (login_otp_web template), then gets a short-lived session token for viewing their bookings.
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_RESEND_MS = 60 * 1000;
+const OTP_MAX_PER_HOUR = 5;
+const OTP_MAX_ATTEMPTS = 5;
+const PORTAL_SESSION_MS = 12 * 60 * 60 * 1000;
+
+function portalMobile(raw: unknown): string {
+  const digits = String(raw ?? "").replace(/\D/g, "");
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
+function otpHash(mobile: string, code: string): string {
+  return crypto.createHash("sha256").update(`${mobile}:${code}`).digest("hex");
+}
+
+async function otpRecord(mobile: string): Promise<any> {
+  const found = (await record("otp", `otp-${mobile}`)) as any;
+  return found?.id === `otp-${mobile}` ? found : null;
+}
+
+async function mobileHasRecords(mobile: string): Promise<boolean> {
+  const sameMobile = (value: unknown) => portalMobile(value) === mobile;
+  if ((await records("appointment")).some((a: any) => sameMobile(a.mobile))) return true;
+  return (await records("patient")).some((p: any) => sameMobile(p.mobile));
+}
+
+router.post("/patient-portal/otp", async (req, res) => {
+  const mobile = portalMobile(req.body?.mobile);
+  if (mobile.length !== 10) return res.status(400).json({ error: "Please enter your 10-digit registered mobile number." });
+  if (!(await mobileHasRecords(mobile))) {
+    return res.status(404).json({ error: "No bookings were found for this mobile number. Please use the number given at the time of booking." });
   }
 
+  const now = Date.now();
+  const existing = await otpRecord(mobile);
+  const recentSends: number[] = (existing?.sends || []).filter((t: number) => now - t < 60 * 60 * 1000);
+  if (existing?.lastSentAt && now - existing.lastSentAt < OTP_RESEND_MS) {
+    const wait = Math.ceil((OTP_RESEND_MS - (now - existing.lastSentAt)) / 1000);
+    return res.status(429).json({ error: `Please wait ${wait} seconds before requesting a new OTP.` });
+  }
+  if (recentSends.length >= OTP_MAX_PER_HOUR) {
+    return res.status(429).json({ error: "Too many OTP requests. Please try again after an hour." });
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  const waConfig = (await records("whatsapp_config"))[0] as any;
+  const msg = otpMessage(waConfig, code);
+  const result = await sendAndLogWhatsApp(waConfig, "Patient Portal", mobile, msg, "Your Oxycare Labs verification code: ******");
+  if (!result.ok) {
+    return res.status(502).json({ error: "We could not send the OTP on WhatsApp right now. Please try again in a few minutes or call the lab." });
+  }
+  await save("otp", {
+    id: `otp-${mobile}`,
+    mobile,
+    hash: otpHash(mobile, code),
+    expiresAt: now + OTP_TTL_MS,
+    attempts: 0,
+    lastSentAt: now,
+    sends: [...recentSends, now],
+  });
+  return res.json({ ok: true, sentTo: `******${mobile.slice(-4)}`, expiresInMinutes: OTP_TTL_MS / 60000 });
+});
+
+router.post("/patient-portal/verify", async (req, res) => {
+  const mobile = portalMobile(req.body?.mobile);
+  const code = String(req.body?.code ?? "").replace(/\D/g, "");
+  const otp = await otpRecord(mobile);
+  if (!otp?.hash || mobile.length !== 10) return res.status(400).json({ error: "Please request an OTP first." });
+  if (Date.now() > Number(otp.expiresAt)) return res.status(400).json({ error: "This OTP has expired. Please request a new one." });
+  if (Number(otp.attempts || 0) >= OTP_MAX_ATTEMPTS) return res.status(429).json({ error: "Too many wrong attempts. Please request a new OTP." });
+
+  const expected = Buffer.from(String(otp.hash), "hex");
+  const given = Buffer.from(otpHash(mobile, code), "hex");
+  if (code.length !== 6 || !crypto.timingSafeEqual(expected, given)) {
+    await save("otp", { ...otp, attempts: Number(otp.attempts || 0) + 1 });
+    return res.status(400).json({ error: "Incorrect OTP. Please check the code sent on WhatsApp." });
+  }
+
+  await save("otp", { ...otp, hash: null, attempts: 0 });
+  const token = crypto.randomBytes(24).toString("hex");
+  await save("portal_session", { id: `ps-${token}`, mobile, expiresAt: Date.now() + PORTAL_SESSION_MS });
+  return res.json({ token, mobile });
+});
+
+router.get("/patient-portal/bookings", async (req, res) => {
+  const token = String(req.get("x-portal-token") || "").replace(/[^a-f0-9]/gi, "");
+  const found = token.length === 48 ? ((await record("portal_session", `ps-${token}`)) as any) : null;
+  // Exact id check: record() can fall back to looser matches.
+  const session = found?.id === `ps-${token}` ? found : null;
+  if (!session || Date.now() > Number(session.expiresAt)) {
+    return res.status(401).json({ error: "Please verify your mobile number with the WhatsApp OTP to view your bookings." });
+  }
+  const mobile = String(session.mobile);
+
   const patients = await records("patient");
-  const matchedPatient = patients.find((p: any) => String(p.mobile || "").trim() === mobile);
+  const matchedPatient = patients.find((p: any) => portalMobile(p.mobile) === mobile);
 
   const appointments = await records("appointment");
   const rawBookings = appointments
-    .filter((a: any) => String(a.mobile || "").trim() === mobile)
+    .filter((a: any) => portalMobile(a.mobile) === mobile)
     .sort((a: any, b: any) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
 
   const bookings = rawBookings.map((a: any) => ({
@@ -2431,7 +2522,257 @@ function templateParam(value: unknown): string {
   return text || "-";
 }
 
-async function sendWhatsAppMessage(cfg: any, mobile: unknown, message: string, templateParams?: unknown[]): Promise<WaResult> {
+// ---------------------------------------------------------------------------
+// Approved Meta templates used for each automatic message. Admins can rename them in WhatsApp Comm,
+// but the variables each builder below fills in must match the approved template body.
+// ---------------------------------------------------------------------------
+type WaEvent = "booking" | "paymentPending" | "cancellation" | "report" | "invoice" | "otp";
+type WaTemplate = { name: string; language: string; components?: any[] };
+type WaOutgoing = { type: string; text: string; template: WaTemplate };
+
+const WA_EVENTS: WaEvent[] = ["booking", "paymentPending", "cancellation", "report", "invoice", "otp"];
+const DEFAULT_WA_TEMPLATES: Record<WaEvent, { name: string; language: string }> = {
+  booking: { name: "booking_created_", language: "en_AE" },
+  paymentPending: { name: "payment_pending", language: "en" },
+  cancellation: { name: "booking_cancellation_confirmation_", language: "en" },
+  report: { name: "patient_report_notification", language: "en" },
+  invoice: { name: "customer_invoice_notification", language: "en" },
+  otp: { name: "login_otp_web", language: "en" },
+};
+
+function waTemplates(cfg: any): Record<WaEvent, { name: string; language: string }> {
+  const out = {} as Record<WaEvent, { name: string; language: string }>;
+  for (const ev of WA_EVENTS) {
+    const saved = cfg?.templates?.[ev] || {};
+    out[ev] = {
+      name: cleanField(saved.name) || DEFAULT_WA_TEMPLATES[ev].name,
+      language: cleanField(saved.language) || DEFAULT_WA_TEMPLATES[ev].language,
+    };
+  }
+  return out;
+}
+
+const bodyParams = (values: unknown[]) => ({ type: "body", parameters: values.map((v) => ({ type: "text", text: templateParam(v) })) });
+const namedBodyParams = (values: Record<string, unknown>) => ({
+  type: "body",
+  parameters: Object.entries(values).map(([name, v]) => ({ type: "text", parameter_name: name, text: templateParam(v) })),
+});
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function fmtDate(value: unknown): string {
+  const m = String(value ?? "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]} ${m[1]}` : String(value ?? "");
+}
+function fmtDateTime(value: unknown): string {
+  const d = new Date(String(value ?? ""));
+  if (Number.isNaN(d.getTime())) return fmtDate(value);
+  const ist = new Date(d.getTime() + 330 * 60 * 1000);
+  const h = ist.getUTCHours();
+  const mm = String(ist.getUTCMinutes()).padStart(2, "0");
+  return `${ist.getUTCDate()} ${MONTHS[ist.getUTCMonth()]} ${ist.getUTCFullYear()}, ${h % 12 || 12}:${mm} ${h < 12 ? "am" : "pm"}`;
+}
+function rupees(value: unknown): string {
+  return `₹ ${Number(value || 0).toLocaleString("en-IN")}`;
+}
+
+function bookingFacts(a: any) {
+  const total = Number(a.totalPrice ?? a.amount ?? 0);
+  const advance = Number(a.advancePayment ?? 0);
+  const balance = Math.max(0, Number(a.remainingAmount ?? total - advance));
+  const isHome = a.bookingType === "Home Collection";
+  const tests = a.testName || (Array.isArray(a.items) ? a.items.map((i: any) => i.testName).filter(Boolean).join(", ") : "");
+  return {
+    id: String(a.id),
+    name: a.patientName || "Patient",
+    age: a.age ?? "-",
+    mobile: String(a.mobile || ""),
+    tests: tests || "-",
+    bookedOn: fmtDateTime(a.createdAt || a.date),
+    collection: `${fmtDate(a.collectionDate || a.date)}, ${a.timeSlot || a.time || ""} (${a.bookingType || "Lab Visit"})`.replace(", (", " ("),
+    address: isHome
+      ? [a.address, a.pinCode].filter(Boolean).join(" - ") || "-"
+      : `Lab visit${a.partnerLabAddress ? ` - ${a.partnerLabAddress}` : ""}`,
+    lab: a.partnerLabName || a.lab || "Oxycare Labs",
+    total,
+    balance,
+    amount: `${rupees(total)} (Advance ${rupees(advance)}, Balance ${rupees(balance)})`,
+    paymentStatus: a.paymentStatus || (balance <= 0 ? "Paid" : advance > 0 ? "Partial" : "Pending"),
+  };
+}
+
+function bookingMessage(cfg: any, a: any): WaOutgoing {
+  const f = bookingFacts(a);
+  const ev: WaEvent = f.balance > 0 ? "paymentPending" : "booking";
+  const tpl = waTemplates(cfg)[ev];
+  const text = `Your appointment with Oxycare Labs is confirmed${f.balance > 0 ? ", but your payment is still pending" : ""}. Booking ID: ${f.id}, Patient: ${f.name}, Tests: ${f.tests}, Sample collection: ${f.collection}, Address: ${f.address}, Lab: ${f.lab}, Amount: ${f.amount}, Payment: ${f.paymentStatus}.`;
+  return {
+    type: ev === "booking" ? "Booking Confirmation" : "Booking Confirmation (Payment Pending)",
+    text,
+    // {{1}} booking ID, {{2}} patient, {{3}} mobile, {{4}} tests, {{5}} booked on, {{6}} sample collection,
+    // {{7}} collection address, {{8}} lab, {{9}} amount, {{10}} payment status
+    template: { ...tpl, components: [bodyParams([f.id, f.name, f.mobile, f.tests, f.bookedOn, f.collection, f.address, f.lab, f.amount, f.paymentStatus])] },
+  };
+}
+
+function cancellationMessage(cfg: any, a: any): WaOutgoing {
+  const f = bookingFacts(a);
+  const tpl = waTemplates(cfg).cancellation;
+  return {
+    type: "Booking Cancellation",
+    text: `Your appointment with Oxycare Labs (Booking ID ${f.id}, ${f.tests}, ${f.collection}) is now marked as Cancelled. Want to rebook? Call us at 8376852126.`,
+    // This template uses named variables.
+    template: {
+      ...tpl,
+      components: [namedBodyParams({
+        booking_id: f.id,
+        customer_name: f.name,
+        patient_age: f.age,
+        mobile_number: f.mobile,
+        tests_booked: f.tests,
+        booked_on: f.bookedOn,
+        sample_collection: f.collection,
+        customer_address: f.address,
+        lab_name: f.lab,
+        booking_amount: rupees(f.total),
+        payment_status: f.paymentStatus,
+      })],
+    },
+  };
+}
+
+function documentMessage(cfg: any, a: any, kind: "report" | "invoice", url: string, fileName: string): WaOutgoing {
+  const f = bookingFacts(a);
+  const tpl = waTemplates(cfg)[kind];
+  const header = { type: "header", parameters: [{ type: "document", document: { link: url, filename: fileName } }] };
+  return kind === "report"
+    ? {
+        type: "Report Ready",
+        text: `Dear ${f.name}, your lab test results are ready for ${f.tests}. Download: ${url}`,
+        template: { ...tpl, components: [header, bodyParams([f.name, f.tests])] },
+      }
+    : {
+        type: "Invoice",
+        text: `Dear ${f.name}, your Oxycare Labs invoice for booking ${f.id}: ${url}`,
+        template: { ...tpl, components: [header, bodyParams([f.name])] },
+      };
+}
+
+function otpMessage(cfg: any, code: string): WaOutgoing {
+  const tpl = waTemplates(cfg).otp;
+  return {
+    type: "Patient Portal OTP",
+    text: `${code} is your Oxycare Labs verification code. It expires in 10 minutes.`,
+    // Authentication templates take the code in the body and again in the copy-code button.
+    template: { ...tpl, components: [bodyParams([code]), { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: code }] }] },
+  };
+}
+
+async function sendAndLogWhatsApp(cfg: any, patientName: unknown, mobile: unknown, msg: WaOutgoing, logText?: string): Promise<WaResult> {
+  const result = await sendWhatsAppMessage(cfg, mobile, msg.text, msg.template);
+  const waLog = {
+    id: uid("log"),
+    patientName: String(patientName || "Patient"),
+    mobile: String(mobile || ""),
+    type: msg.type,
+    message: logText || msg.text,
+    template: msg.template.name,
+    status: result.status,
+    apiResponse: result.details,
+    messageId: result.messageId,
+    timestamp: new Date().toISOString(),
+  };
+  await db.insert(diagnosticRecordsTable).values({ id: `whatsapp_log:${waLog.id}`, entity: "whatsapp_log", payload: waLog });
+  return result;
+}
+
+async function notifyCancellation(a: any): Promise<WaResult | null> {
+  const cfg = (await records("whatsapp_config"))[0] as any;
+  if (!cfg || cfg.autoSendCancellation === false) return null;
+  return sendAndLogWhatsApp(cfg, a.patientName, a.mobile, cancellationMessage(cfg, a));
+}
+
+// ---------------------------------------------------------------------------
+// Uploaded documents (reports, invoices, prescriptions) are kept in Postgres, so they survive
+// redeploys, and served from an unguessable link that Meta and the patient can open.
+// ---------------------------------------------------------------------------
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+const ALLOWED_UPLOAD_TYPES: Record<string, string> = {
+  "application/pdf": "pdf",
+  "image/jpeg": "jpg",
+  "image/png": "png",
+};
+
+function safeFileName(raw: unknown, fallback: string): string {
+  const name = String(raw ?? "").split(/[\\/]/).pop()!.replace(/[^\w.\- ]+/g, "").replace(/\s+/g, "_").slice(0, 100);
+  return name || fallback;
+}
+
+function publicBaseUrl(req: Request): string {
+  const host = String(req.get("x-forwarded-host") || req.get("host") || "").split(",")[0].trim();
+  const local = /^(localhost|127\.|0\.0\.0\.0|\[::1\])/.test(host);
+  const proto = local ? String(req.get("x-forwarded-proto") || req.protocol).split(",")[0].trim() : "https";
+  return `${proto}://${host}`;
+}
+
+async function storeFile(req: Request, data: string, name: string, mimeType: unknown, meta: Record<string, unknown>): Promise<{ url: string; id: string } | { error: string }> {
+  const match = data.match(/^data:([\w/+.-]+);base64,(.*)$/s);
+  const mime = String(match?.[1] || mimeType || "application/pdf").toLowerCase();
+  if (!ALLOWED_UPLOAD_TYPES[mime]) return { error: "Only PDF, JPG or PNG files can be uploaded." };
+  const b64 = (match ? match[2] : data).replace(/\s/g, "");
+  const bytes = Buffer.from(b64, "base64");
+  if (!bytes.length) return { error: "The file is empty." };
+  if (bytes.length > MAX_UPLOAD_BYTES) return { error: "The file is larger than 15 MB. Please upload a smaller PDF." };
+  if (mime === "application/pdf" && bytes.subarray(0, 5).toString() !== "%PDF-") return { error: "This file is not a valid PDF." };
+  const ext = ALLOWED_UPLOAD_TYPES[mime];
+  const fileName = /\.\w{2,4}$/.test(name) ? name : `${name}.${ext}`;
+  const id = crypto.randomBytes(16).toString("hex");
+  await db.insert(diagnosticRecordsTable).values({
+    id: `file:${id}`,
+    entity: "file",
+    payload: { id, name: fileName, mime, size: bytes.length, data: bytes.toString("base64"), createdAt: new Date().toISOString(), ...meta },
+  });
+  return { id, url: `${publicBaseUrl(req)}/api/files/${id}/${encodeURIComponent(fileName)}` };
+}
+
+router.get("/files/:id{/:name}", async (req, res) => {
+  const id = String(req.params.id || "").replace(/[^a-f0-9]/gi, "");
+  if (id.length !== 32) return res.sendStatus(404);
+  const rows: any[] = await db.select().from(diagnosticRecordsTable).where(eq(diagnosticRecordsTable.id, `file:${id}`));
+  const file = rows.find((r: any) => r.id === `file:${id}`)?.payload;
+  if (!file?.data) return res.sendStatus(404);
+  res.setHeader("Content-Type", file.mime || "application/pdf");
+  res.setHeader("Content-Disposition", `inline; filename="${String(file.name || "document.pdf").replace(/"/g, "")}"`);
+  res.setHeader("Cache-Control", "private, max-age=3600");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  return res.send(Buffer.from(file.data, "base64"));
+});
+
+// A one-page sample PDF so the report / invoice templates can be tested from WhatsApp Comm.
+function samplePdf(): Buffer {
+  const text = "Oxycare Labs - sample document for WhatsApp testing";
+  const content = `BT /F1 16 Tf 60 760 Td (${text}) Tj ET`;
+  const objs = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let out = "%PDF-1.4\n";
+  const offsets: number[] = [];
+  objs.forEach((o, i) => { offsets.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}`;
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return Buffer.from(out, "latin1");
+}
+router.get("/whatsapp/sample.pdf", (_req, res) => {
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", 'inline; filename="Oxycare_Sample.pdf"');
+  res.send(samplePdf());
+});
+
+async function sendWhatsAppMessage(cfg: any, mobile: unknown, message: string, template?: WaTemplate): Promise<WaResult> {
   if (!cfg) return { ok: false, status: "Not sent", details: "WhatsApp is not configured. Open WhatsApp Comm and save your API settings." };
   if (!cfg.enabled) return { ok: false, status: "Not sent", details: "WhatsApp messaging is disabled in WhatsApp Comm settings." };
 
@@ -2489,8 +2830,8 @@ async function sendWhatsAppMessage(cfg: any, mobile: unknown, message: string, t
       if (!url) return { ok: false, status: "Failed", details: "Meta Phone Number ID is missing (Instance ID field)." };
       // Business-initiated messages (e.g. booking confirmations) must use an approved template;
       // Meta accepts free text but silently drops it unless the patient wrote to us in the last 24h.
-      const templateName = cleanField(cfg.templateName);
-      const useTemplate = Boolean(templateName && templateParams);
+      const templateName = cleanField(template?.name);
+      const useTemplate = Boolean(templateName);
       const payload = useTemplate
         ? {
             messaging_product: "whatsapp",
@@ -2499,10 +2840,8 @@ async function sendWhatsAppMessage(cfg: any, mobile: unknown, message: string, t
             type: "template",
             template: {
               name: templateName,
-              language: { code: cleanField(cfg.templateLanguage) || "en" },
-              ...(templateParams!.length
-                ? { components: [{ type: "body", parameters: templateParams!.map((v) => ({ type: "text", text: templateParam(v) })) }] }
-                : {}),
+              language: { code: cleanField(template?.language) || "en" },
+              ...(template?.components?.length ? { components: template.components } : {}),
             },
           }
         : { messaging_product: "whatsapp", recipient_type: "individual", to, type: "text", text: { preview_url: true, body: message } };
@@ -2575,7 +2914,7 @@ router.get("/whatsapp/config", async (_req, res) => {
       existing.webhookVerifyToken = `oxy_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
       await save("whatsapp_config", existing);
     }
-    return res.json(maskConfig(existing));
+    return res.json(maskConfig({ ...existing, templates: waTemplates(existing) }));
   }
   const defaultConfig = {
     id: "cfg-main",
@@ -2587,10 +2926,12 @@ router.get("/whatsapp/config", async (_req, res) => {
     senderNumber: "",
     autoSendBooking: true,
     autoSendReport: true,
+    autoSendInvoice: true,
+    autoSendCancellation: true,
     updatedAt: new Date().toISOString()
   };
   await db.insert(diagnosticRecordsTable).values({ id: `whatsapp_config:${defaultConfig.id}`, entity: "whatsapp_config", payload: defaultConfig });
-  return res.json(defaultConfig);
+  return res.json({ ...defaultConfig, templates: waTemplates(defaultConfig) });
 });
 
 router.post("/whatsapp/config", async (req, res) => {
@@ -2607,15 +2948,16 @@ router.post("/whatsapp/config", async (req, res) => {
     senderNumber: body.senderNumber || "",
     autoSendBooking: body.autoSendBooking !== false,
     autoSendReport: body.autoSendReport !== false,
-    templateName: cleanField(body.templateName),
-    templateLanguage: cleanField(body.templateLanguage) || "en",
+    autoSendInvoice: body.autoSendInvoice !== false,
+    autoSendCancellation: body.autoSendCancellation !== false,
+    templates: waTemplates({ templates: body.templates ?? previous?.templates }),
     webhookVerifyToken: cleanField(body.webhookVerifyToken) || previous?.webhookVerifyToken || `oxy_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`,
     webhookForwardUrl: cleanUrl(body.webhookForwardUrl),
     updatedAt: new Date().toISOString()
   };
   await save("whatsapp_config", config);
   await logAudit(body.updatedBy || "Admin Priya", "ADMIN", "UPDATE_WHATSAPP_CONFIG", "whatsapp_config", "cfg-main", { provider: config.provider, apiUrl: config.apiUrl });
-  return res.json(maskConfig(config));
+  return res.json(maskConfig({ ...config, templates: waTemplates(config) }));
 });
 
 // Meta webhook: Meta reports delivered / read / failed here after accepting a message.
@@ -2734,10 +3076,34 @@ router.post("/whatsapp/test", async (req, res) => {
     : stored;
 
   // The test button always tries to send, even if automatic messaging is switched off.
-  const sampleParams = req.body.useTemplate
-    ? ["Test Patient", "1000", "CBC (Complete Blood Count)", new Date().toISOString().slice(0, 10) + " 09:00 AM", "₹500", "₹0"]
-    : undefined;
-  const result = await sendWhatsAppMessage(cfg ? { ...cfg, enabled: true } : cfg, targetMobile, targetMessage, sampleParams);
+  // testEvent picks which template to try, filled with sample values; none means plain text.
+  const testEvent = String(req.body.testEvent || (req.body.useTemplate ? "booking" : ""));
+  const sample = {
+    id: "1000",
+    patientName: "Test Patient",
+    age: 30,
+    mobile: targetMobile,
+    testName: "CBC (Complete Blood Count)",
+    createdAt: new Date().toISOString(),
+    collectionDate: today(),
+    timeSlot: "09:00 AM",
+    bookingType: "Home Collection",
+    address: "Sector 62, Noida",
+    pinCode: "201301",
+    partnerLabName: "Oxycare Labs",
+    totalPrice: 500,
+    advancePayment: testEvent === "paymentPending" ? 0 : 500,
+    remainingAmount: testEvent === "paymentPending" ? 500 : 0,
+    paymentStatus: testEvent === "paymentPending" ? "Pending" : "Paid",
+  };
+  const sampleUrl = `${publicBaseUrl(req)}/api/whatsapp/sample.pdf`;
+  const testMsg: WaOutgoing | null =
+    testEvent === "booking" || testEvent === "paymentPending" ? bookingMessage(cfg, sample)
+    : testEvent === "cancellation" ? cancellationMessage(cfg, sample)
+    : testEvent === "report" || testEvent === "invoice" ? documentMessage(cfg, sample, testEvent, sampleUrl, "Oxycare_Sample.pdf")
+    : testEvent === "otp" ? otpMessage(cfg, "123456")
+    : null;
+  const result = await sendWhatsAppMessage(cfg ? { ...cfg, enabled: true } : cfg, targetMobile, testMsg?.text || targetMessage, testMsg?.template);
   const liveStatus = result.status;
   const details = result.details;
 
@@ -2745,8 +3111,9 @@ router.post("/whatsapp/test", async (req, res) => {
     id: uid("log"),
     patientName: "Admin Test",
     mobile: targetMobile,
-    type: "API Connectivity Test",
-    message: targetMessage,
+    type: testMsg ? `Test: ${testMsg.type}` : "API Connectivity Test",
+    message: testMsg?.text || targetMessage,
+    template: testMsg?.template.name,
     status: liveStatus,
     apiResponse: details,
     messageId: result.messageId,
