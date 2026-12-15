@@ -4092,6 +4092,41 @@ function ReferralPortal({ currentUser }: { currentUser: UserAccount }) {
 }
 
 // Multi-Test & Home Collection Booking Creation Component
+function FormSection({ step, title, hint, action, children }: { step: number; title: string; hint?: string; action?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="rounded-2xl border border-border bg-card p-5 space-y-4 shadow-[0_5px_18px_hsl(210_20%_60%_/_0.06)]">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <span className="grid size-7 shrink-0 place-items-center rounded-full bg-primary text-xs font-bold text-primary-foreground">{step}</span>
+          <div>
+            <h3 className="text-sm font-bold text-foreground">{title}</h3>
+            {hint && <p className="mt-0.5 text-xs text-muted-foreground">{hint}</p>}
+          </div>
+        </div>
+        {action}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function Segmented<T extends string>({ value, options, onChange }: { value: T; options: { value: T; label: string }[]; onChange: (v: T) => void }) {
+  return (
+    <div className="inline-flex rounded-xl border border-border bg-muted p-0.5 text-xs font-semibold">
+      {options.map((o) => (
+        <button
+          key={o.value}
+          type="button"
+          onClick={() => onChange(o.value)}
+          className={cx('rounded-lg px-3 py-1.5 transition-all', value === o.value ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground')}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function NewAppointment({ currentUser }: { currentUser: UserAccount }) {
   const [location, navigate] = useLocation();
   const [patients, setPatients] = useState<Patient[]>([]);
@@ -4292,10 +4327,13 @@ function NewAppointment({ currentUser }: { currentUser: UserAccount }) {
     // Tests already in the cart are re-priced from the chosen lab; tests it doesn't conduct are removed
     if (selectedTests.length === 0) return;
     const removed = selectedTests.filter((item) => !findInLab(lab, item));
+    const seen = new Set<string>();
     setSelectedTests(
       selectedTests.flatMap((item) => {
         const lt = findInLab(lab, item);
-        if (!lt) return [];
+        // Two cart lines can map to the same test of this lab: keep only one.
+        if (!lt || seen.has(lt.id)) return [];
+        seen.add(lt.id);
         const price = Number(lt.price || 0);
         return [{
           ...item,
@@ -4316,12 +4354,21 @@ function NewAppointment({ currentUser }: { currentUser: UserAccount }) {
     }
   };
 
+  // A test is "already added" if its id, code or name matches a cart line (ids change when a lab is picked).
+  const isSameTest = (item: TestItemSnapshot, t: any) =>
+    item.testId === t.id ||
+    (!!t.testCode && !!item.testCode && item.testCode.toLowerCase() === String(t.testCode).toLowerCase()) ||
+    item.testName.trim().toLowerCase() === String(t.name || '').trim().toLowerCase();
+  const isInCart = (t: any) => selectedTests.some((item) => isSameTest(item, t));
+
+  // Each test is added once. Clicking it again (or double-clicking) never adds a second copy.
   const addTestToCart = (t: any) => {
+    if (isInCart(t)) {
+      toast.info(`${t.name} is already added`);
+      return;
+    }
     setSelectedTests((prev) => {
-      const existing = prev.find((item) => item.testId === t.id);
-      if (existing) {
-        return prev.map((item) => item.testId === t.id ? { ...item, quantity: item.quantity + 1, lineTotal: (item.quantity + 1) * item.price } : item);
-      }
+      if (prev.some((item) => isSameTest(item, t))) return prev;
       return [
         ...prev,
         {
@@ -4342,18 +4389,6 @@ function NewAppointment({ currentUser }: { currentUser: UserAccount }) {
 
   const removeTestFromCart = (id: string) => {
     setSelectedTests((prev) => prev.filter((item) => item.testId !== id));
-  };
-
-  const updateQuantity = (id: string, delta: number) => {
-    setSelectedTests((prev) =>
-      prev.map((item) => {
-        if (item.testId === id) {
-          const newQty = Math.max(1, item.quantity + delta);
-          return { ...item, quantity: newQty, lineTotal: newQty * item.price };
-        }
-        return item;
-      })
-    );
   };
 
   // Cart financial totals
@@ -4502,61 +4537,333 @@ function NewAppointment({ currentUser }: { currentUser: UserAccount }) {
         title="Booking Confirmed — Share Details"
         onClose={() => { setBookingResult(null); navigate('/appointments'); }}
       />
-      <PageTitle eyebrow="Frontdesk & Partner Booking" title="Create Patient Booking" detail="Select single or multiple diagnostic tests/packages, specify partner lab, and snapshot financial rates." />
-      <Panel className="max-w-4xl p-6">
-        <form onSubmit={handleSubmit} className="space-y-6">
-          {/* Home Collection vs Center Visit Mode Switcher */}
-          <div className="rounded-2xl border border-primary/20 bg-primary/5 p-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Truck className="text-primary" size={20} />
-                <div>
-                  <div className="font-bold text-sm text-foreground">Booking Workflow Type</div>
-                  <div className="text-xs text-muted-foreground">Toggle between Center/Lab Visit and Home Sample Collection</div>
+      <PageTitle eyebrow="Frontdesk & Partner Booking" title="Create Patient Booking" detail="Fill the steps in order: patient, tests, lab, sample collection and payment." />
+      <form onSubmit={handleSubmit} className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px] lg:items-start">
+        <div className="space-y-5 min-w-0">
+          {/* 1. Patient */}
+          <FormSection
+            step={1}
+            title="Patient"
+            hint={patientMode === 'registered' ? 'Search by name, mobile number or UHID.' : 'Enter the new patient\'s details.'}
+            action={
+              <Segmented
+                value={patientMode}
+                onChange={(v) => setPatientMode(v as "registered" | "custom")}
+                options={[{ value: 'registered', label: 'Existing patient' }, { value: 'custom', label: 'New patient' }]}
+              />
+            }
+          >
+            {patientMode === 'registered' ? (
+              selectedPatientObj ? (
+                <div className="rounded-xl border border-primary/30 bg-primary/5 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-primary text-sm font-bold text-primary-foreground">
+                        {initials(selectedPatientObj.name)}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-foreground">
+                          {selectedPatientObj.name}
+                          <span className="mono rounded bg-primary/10 px-2 py-0.5 text-[10px] font-bold text-primary">{selectedPatientObj.uhid}</span>
+                        </div>
+                        <div className="text-xs text-muted-foreground">
+                          {selectedPatientObj.mobile} · {selectedPatientObj.age} yrs · {selectedPatientObj.gender}
+                        </div>
+                      </div>
+                    </div>
+                    <Button type="button" variant="secondary" className="h-8 shrink-0 text-xs" onClick={() => { setPatientId(''); setPatientSearch(''); }}>
+                      Change
+                    </Button>
+                  </div>
+                  {(loadingHistory || patientHistory.length > 0) && (
+                    <div className="text-[11px] text-muted-foreground">
+                      <span className="font-semibold text-foreground">Previous tests: </span>
+                      {loadingHistory
+                        ? 'Loading...'
+                        : patientHistory.slice(0, 6).map((h) => `${h.testName} (${formatDay(h.date)})`).join(' · ')}
+                    </div>
+                  )}
                 </div>
+              ) : (
+                <div className="relative">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" size={16} />
+                  <Input
+                    value={patientSearch}
+                    onChange={(e) => setPatientSearch(e.target.value)}
+                    placeholder="Search patient by name, mobile or UHID..."
+                    className="pl-9"
+                    autoFocus
+                  />
+                  {patientSearch && (
+                    <div className="absolute left-0 right-0 top-full z-20 mt-1 max-h-60 overflow-y-auto rounded-xl border border-border bg-card p-1 shadow-xl">
+                      {filteredPatients.length === 0 ? (
+                        <div className="p-3 text-center text-xs text-muted-foreground">
+                          No patient found for "{patientSearch}".{' '}
+                          <button type="button" className="font-semibold text-primary hover:underline" onClick={() => { setPatientMode('custom'); setCustomName(/^\d+$/.test(patientSearch) ? '' : patientSearch); setCustomMobile(/^\d+$/.test(patientSearch) ? patientSearch.slice(0, 10) : ''); }}>
+                            Add as new patient
+                          </button>
+                        </div>
+                      ) : (
+                        filteredPatients.slice(0, 30).map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => { setPatientId(p.id); setPatientSearch(''); }}
+                            className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs hover:bg-muted"
+                          >
+                            <span>
+                              <span className="font-bold text-foreground">{p.name}</span>
+                              <span className="mono ml-2 text-[10px] text-muted-foreground">{p.uhid}</span>
+                            </span>
+                            <span className="mono text-muted-foreground">{p.mobile} · {p.age}y</span>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            ) : (
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Full name *"><Input value={customName} onChange={(e) => setCustomName(e.target.value)} placeholder="e.g. Rahul Sharma" required /></Field>
+                <Field label="Mobile number *">
+                  <Input
+                    value={customMobile}
+                    onChange={(e) => setCustomMobile(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                    placeholder="10-digit mobile"
+                    inputMode="numeric"
+                    required
+                  />
+                </Field>
+                <Field label="Age (years)"><Input type="number" min={0} max={120} value={customAge} onChange={(e) => setCustomAge(e.target.value)} /></Field>
+                <Field label="Gender">
+                  <Select value={customGender} onChange={(e) => setCustomGender(e.target.value)}>
+                    <option value="Male">Male</option><option value="Female">Female</option><option value="Other">Other</option>
+                  </Select>
+                </Field>
               </div>
-              <label className="flex items-center gap-2 cursor-pointer rounded-xl bg-card border border-border px-3 py-1.5 shadow-sm">
-                <input
-                  type="checkbox"
-                  checked={isHomeCollection}
-                  onChange={(e) => setIsHomeCollection(e.target.checked)}
-                  className="size-4 rounded border-input text-primary focus:ring-primary"
-                />
-                <span className="text-xs font-bold">{isHomeCollection ? 'Home Collection Booking' : 'Regular Lab Visit'}</span>
-              </label>
+            )}
+          </FormSection>
+
+          {/* 2. Tests */}
+          <FormSection
+            step={2}
+            title="Tests"
+            hint={selectedLab ? `Showing tests offered by ${selectedLab.name}.` : 'Search tests from all partner labs. Click a test to add it.'}
+            action={selectedTests.length > 0 ? <span className="mono rounded-lg bg-primary/10 px-2.5 py-1 text-xs font-bold text-primary">{selectedTests.length} added</span> : undefined}
+          >
+            <div className="relative">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" size={16} />
+              <Input
+                value={testSearch}
+                onChange={(e) => setTestSearch(e.target.value)}
+                onFocus={() => setTestPickerOpen(true)}
+                onBlur={() => setTestPickerOpen(false)}
+                placeholder={selectedLab ? `Search ${labTests.length} tests (e.g. CBC, Lipid, Thyroid)...` : `Search ${allLabsTests.length} tests (e.g. CBC, Lipid, Thyroid)...`}
+                className="pl-9"
+              />
+              {(testSearch || testPickerOpen) && (
+                <div
+                  className="absolute left-0 right-0 top-full z-20 mt-1 max-h-72 overflow-y-auto rounded-xl border border-border bg-card p-1 shadow-xl"
+                  onMouseDown={(e) => e.preventDefault()}
+                >
+                  {filteredTests.length === 0 && (
+                    <div className="p-4 text-center text-xs text-muted-foreground">
+                      {selectedLab
+                        ? (labTests.length === 0
+                          ? `${selectedLab.name} has no tests yet. Add tests in Partner Labs → Manage Tests.`
+                          : `No test in ${selectedLab.name} matches "${testSearch}". Change the lab in step 3 to book it elsewhere.`)
+                        : (allLabsTests.length === 0
+                          ? 'No partner lab has tests yet. Add tests in Partner Labs → Manage Tests.'
+                          : `No test matches "${testSearch}".`)}
+                    </div>
+                  )}
+                  {filteredTests.map((t: any) => {
+                    const added = isInCart(t);
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        disabled={added}
+                        onClick={() => { addTestToCart(t); setTestSearch(''); }}
+                        className={cx(
+                          'flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left text-xs transition-colors',
+                          added ? 'cursor-default bg-primary/5' : 'hover:bg-muted'
+                        )}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-bold text-foreground">{t.name}</span>
+                            {t.testCode && <span className="mono text-[10px] text-muted-foreground">{t.testCode}</span>}
+                          </div>
+                          <div className="mt-0.5 truncate text-[10px] text-muted-foreground">
+                            {t.department}
+                            {!selectedLab && Array.isArray(t.labNames) ? ` · ${t.labNames.length === 1 ? t.labNames[0] : `${t.labNames.length} labs`}` : ''}
+                          </div>
+                        </div>
+                        <div className="shrink-0 text-right">
+                          {added ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-primary"><Check size={13} /> Added</span>
+                          ) : (
+                            <span className="font-bold text-primary">
+                              {!selectedLab && t.minPrice !== undefined && t.minPrice !== t.maxPrice
+                                ? `${money(t.minPrice)} – ${money(t.maxPrice)}`
+                                : money(t.price)}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            {/* Patient Address — required for Home Collection, optional for Lab Visit */}
-            <div className="mt-4 pt-4 border-t border-primary/15 grid gap-3 sm:grid-cols-3">
-              <Field label={isHomeCollection ? 'Complete Patient Address *' : 'Complete Patient Address'} className="sm:col-span-2">
-                <Input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="House/Flat No., Street, Landmark, Area, City..." required={isHomeCollection} />
-              </Field>
-              <Field label={isHomeCollection ? 'PIN Code *' : 'PIN Code'}>
-                <Input value={pinCode} onChange={(e) => setPinCode(e.target.value)} placeholder="e.g. 560034" required={isHomeCollection} />
-              </Field>
-            </div>
-          </div>
-
-          {/* Booking Date & Time (automatic) + Sample Collection Date & Time */}
-          <div className="space-y-3 rounded-2xl border border-border bg-card p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <div className="grid size-7 place-items-center rounded-lg bg-primary/10 text-primary">
-                  <CalendarDays size={15} />
-                </div>
-                <span className="font-bold text-sm text-foreground">Sample Collection Date & Time *</span>
+            {selectedTests.length > 0 ? (
+              <div className="divide-y divide-border rounded-xl border border-border">
+                {selectedTests.map((item) => (
+                  <div key={item.testId} className="flex items-start justify-between gap-3 px-3 py-2.5">
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-foreground">{item.testName}</div>
+                      <div className="mt-0.5 text-[11px] text-muted-foreground">
+                        {item.instructions && item.instructions !== 'No special preparation required.' ? `Prep: ${item.instructions}` : 'No special preparation'}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px]">
+                        {item.parameters && item.parameters.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setViewingParams({ testName: item.testName, testCode: item.testCode, parameters: item.parameters || [] })}
+                            className="inline-flex items-center gap-1 rounded border border-primary/25 bg-primary/10 px-1.5 py-0.5 font-bold text-primary hover:bg-primary/20"
+                          >
+                            <FlaskConical size={10} /> {item.parameters.length} parameters
+                          </button>
+                        )}
+                        {(canViewIncentive || currentUser.role === 'DOCTOR') && item.partnerShare > 0 && (
+                          <span className="font-semibold text-[#167366]">Share {money(item.partnerShare)}</span>
+                        )}
+                        {canViewIncentive && item.agentIncentive > 0 && (
+                          <span className="font-semibold text-[#a96816]">Incentive {money(item.agentIncentive)}</span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="text-sm font-bold text-foreground">{money(item.price)}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeTestFromCart(item.testId)}
+                        className="grid size-7 place-items-center rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                        aria-label={`Remove ${item.testName}`}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
-              <span className="mono rounded-lg bg-muted px-2.5 py-1 text-[10px] font-bold text-muted-foreground">
-                Booking date & time: recorded automatically on save
-              </span>
-            </div>
+            ) : (
+              <div className="rounded-xl border border-dashed border-border p-5 text-center text-xs text-muted-foreground">
+                No tests added yet.
+              </div>
+            )}
+          </FormSection>
+
+          {/* 3. Partner lab */}
+          <FormSection
+            step={3}
+            title="Partner lab *"
+            hint={selectedTests.length > 0 ? 'Only labs that offer all the selected tests are listed.' : 'Pick a lab, or add tests first to see the labs that offer them.'}
+          >
+            {selectedLab && !isChangingLab ? (
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-primary/30 bg-primary/5 p-3">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="grid size-9 shrink-0 place-items-center rounded-xl bg-primary text-primary-foreground">
+                    <Building2 size={17} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-foreground">{selectedLab.name}</div>
+                    <div className="truncate text-xs text-muted-foreground">
+                      {[selectedLab.address, selectedLab.city, selectedLab.phone].filter(Boolean).join(' · ')}
+                    </div>
+                  </div>
+                </div>
+                <Button type="button" variant="secondary" className="h-8 shrink-0 text-xs" onClick={() => { setIsChangingLab(true); setLabSearch(''); }}>
+                  Change
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="relative">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" size={16} />
+                  <Input
+                    value={labSearch}
+                    onChange={(e) => setLabSearch(e.target.value)}
+                    placeholder="Search labs by name or city..."
+                    className="pl-9"
+                    autoFocus={isChangingLab}
+                  />
+                </div>
+                <div className="max-h-56 space-y-1 overflow-y-auto rounded-xl border border-border p-1">
+                  {eligibleLabs.length === 0 ? (
+                    <div className="p-4 text-center text-xs text-muted-foreground">
+                      {labSearch
+                        ? `No lab matching "${labSearch}" offers the selected tests.`
+                        : 'No single lab offers all the selected tests. Remove a test, or add it to a lab in Partner Labs → Manage Tests.'}
+                    </div>
+                  ) : (
+                    eligibleLabs.map(({ lab, testCount, cartTotal }) => (
+                      <button
+                        key={lab.id}
+                        type="button"
+                        onClick={() => handleSelectLab(lab)}
+                        className={cx(
+                          'flex w-full items-center justify-between gap-3 rounded-lg p-2.5 text-left text-xs transition-colors hover:bg-muted',
+                          selectedLabId === lab.id && 'bg-primary/10'
+                        )}
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-foreground">{lab.name}{lab.city ? <span className="ml-1.5 font-normal text-muted-foreground">· {lab.city}</span> : null}</div>
+                          <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{lab.address}</div>
+                        </div>
+                        <div className="shrink-0 text-right">
+                          {selectedTests.length > 0
+                            ? <div className="text-xs font-bold text-primary">{money(cartTotal)}</div>
+                            : <div className="text-[11px] text-muted-foreground">{testCount} tests</div>}
+                        </div>
+                      </button>
+                    ))
+                  )}
+                </div>
+                {isChangingLab && selectedLab && (
+                  <div className="flex justify-end">
+                    <button type="button" onClick={() => setIsChangingLab(false)} className="text-xs font-semibold text-muted-foreground hover:text-foreground hover:underline">
+                      Keep {selectedLab.name}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </FormSection>
+
+          {/* 4. Sample collection */}
+          <FormSection
+            step={4}
+            title="Sample collection"
+            hint="Booking date and time are recorded automatically."
+            action={
+              <Segmented
+                value={isHomeCollection ? 'home' : 'lab'}
+                onChange={(v) => setIsHomeCollection(v === 'home')}
+                options={[{ value: 'lab', label: 'Lab visit' }, { value: 'home', label: 'Home collection' }]}
+              />
+            }
+          >
             <div className="grid gap-3 sm:grid-cols-2">
-              <Field label={isHomeCollection ? 'Home Collection Date *' : 'Lab Visit / Collection Date *'}>
+              <Field label={isHomeCollection ? 'Collection date *' : 'Visit date *'}>
                 <Input type="date" value={collectionDate} min={today} onChange={(e) => setCollectionDate(e.target.value)} required />
               </Field>
-              <Field label="Collection Time *">
+              <Field label={isHomeCollection ? 'Collection time *' : 'Visit time *'}>
                 <Select value={collectionChoice} onChange={(e) => setCollectionChoice(e.target.value)} required>
-                  <option value="">Select collection time...</option>
+                  <option value="">Select time...</option>
                   {matchingSlots.length > 0 && (
                     <optgroup label="Configured slots">
                       {matchingSlots.map((s: any) => (
@@ -4568,7 +4875,7 @@ function NewAppointment({ currentUser }: { currentUser: UserAccount }) {
                       ))}
                     </optgroup>
                   )}
-                  <optgroup label="Standard collection times">
+                  <optgroup label="Standard times">
                     {STANDARD_COLLECTION_TIMES.map((t) => (
                       <option key={t} value={`time:${t}`}>{t}</option>
                     ))}
@@ -4576,679 +4883,175 @@ function NewAppointment({ currentUser }: { currentUser: UserAccount }) {
                 </Select>
               </Field>
             </div>
-          </div>
-
-          {/* Patient Selection */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-foreground">Patient Information *</span>
-              <div className="flex rounded-lg border border-border bg-muted p-0.5 text-xs font-semibold">
-                <button
-                  type="button"
-                  onClick={() => setPatientMode('registered')}
-                  className={cx('rounded-md px-3 py-1 transition-all', patientMode === 'registered' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground')}
-                >
-                  Registered Patient
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPatientMode('custom')}
-                  className={cx('rounded-md px-3 py-1 transition-all', patientMode === 'custom' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground')}
-                >
-                  New Patient
-                </button>
-              </div>
-            </div>
-
-            {patientMode === 'registered' ? (
-              <div className="space-y-3">
-                {selectedPatientObj ? (
-                  <div className="rounded-2xl border border-primary/30 bg-primary/5 p-4 shadow-sm space-y-3">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-3">
-                        <div className="grid size-10 place-items-center rounded-xl bg-primary text-primary-foreground font-bold text-sm">
-                          {initials(selectedPatientObj.name)}
-                        </div>
-                        <div>
-                          <div className="font-bold text-sm text-foreground flex items-center gap-2">
-                            <span>{selectedPatientObj.name}</span>
-                            <span className="mono rounded bg-primary/10 px-2 py-0.5 text-[10px] font-bold text-primary">{selectedPatientObj.uhid}</span>
-                          </div>
-                          <div className="text-xs text-muted-foreground mt-0.5">
-                            Mobile: {selectedPatientObj.mobile} · {selectedPatientObj.age} yrs ({selectedPatientObj.gender})
-                          </div>
-                        </div>
-                      </div>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        className="text-xs font-semibold hover:bg-destructive/10 hover:text-destructive"
-                        onClick={() => { setPatientId(''); setPatientSearch(''); }}
-                      >
-                        <X size={15} /> Change Patient
-                      </Button>
-                    </div>
-
-                    {selectedPatientObj.address && (
-                      <div className="flex items-start gap-2 rounded-xl border border-border bg-card px-3 py-2 text-xs">
-                        <MapPin size={14} className="mt-0.5 shrink-0 text-primary" />
-                        <div>
-                          <span className="font-bold text-foreground">Saved Address: </span>
-                          <span className="text-muted-foreground">{selectedPatientObj.address}{selectedPatientObj.pinCode ? ` — ${selectedPatientObj.pinCode}` : ''}</span>
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="rounded-xl border border-border bg-card px-3 py-2">
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground mb-1.5">
-                        Previous Tests Conducted
-                      </div>
-                      {loadingHistory ? (
-                        <div className="text-xs text-muted-foreground">Loading history...</div>
-                      ) : patientHistory.length === 0 ? (
-                        <div className="text-xs text-muted-foreground">No previous bookings on file for this patient.</div>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5">
-                          {patientHistory.slice(0, 10).map((h) => (
-                            <span
-                              key={h.id}
-                              title={`${h.id} · ${h.status}`}
-                              className="mono rounded-lg bg-muted px-2 py-1 text-[10px] font-semibold text-foreground"
-                            >
-                              {h.testName} <span className="text-muted-foreground">({formatDay(h.date)})</span>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    <Field label="Search Registered Patient *">
-                      <div className="relative">
-                        <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" size={16} />
-                        <Input
-                          value={patientSearch}
-                          onChange={(e) => setPatientSearch(e.target.value)}
-                          placeholder="Type patient name, UHID, mobile number to search..."
-                          className="pl-9"
-                        />
-                      </div>
-                    </Field>
-
-                    {patientSearch && (
-                      <div className="max-h-48 overflow-y-auto rounded-2xl border border-border bg-card p-2 shadow-lg space-y-1 scrollbar-thin">
-                        {filteredPatients.length === 0 ? (
-                          <div className="p-3 text-center text-xs text-muted-foreground">No registered patients found matching "{patientSearch}"</div>
-                        ) : (
-                          filteredPatients.map((p) => (
-                            <button
-                              key={p.id}
-                              type="button"
-                              onClick={() => { setPatientId(p.id); setPatientSearch(''); }}
-                              className="flex w-full items-center justify-between rounded-xl p-2.5 text-left text-xs hover:bg-primary/10 transition-colors"
-                            >
-                              <div>
-                                <span className="font-bold text-foreground">{p.name}</span>
-                                <span className="mono text-[10px] text-muted-foreground ml-2">({p.uhid})</span>
-                              </div>
-                              <div className="text-muted-foreground font-mono">{p.mobile} · {p.age}y</div>
-                            </button>
-                          ))
-                        )}
-                      </div>
-                    )}
-
-                    <Field label="Or Select From Registered Patients Dropdown">
-                      <Select value={patientId} onChange={(e) => setPatientId(e.target.value)}>
-                        <option value="">Choose registered patient...</option>
-                        {filteredPatients.map((p) => (
-                          <option key={p.id} value={p.id}>{p.name} — {p.uhid} · {p.mobile} ({p.age}y {p.gender})</option>
-                        ))}
-                      </Select>
-                    </Field>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="grid gap-3 rounded-2xl border border-border bg-muted/20 p-4 sm:grid-cols-2">
-                <Field label="Patient Full Name *"><Input value={customName} onChange={(e) => setCustomName(e.target.value)} placeholder="e.g. Rahul Sharma" required /></Field>
-                <Field label="Mobile Number *"><Input value={customMobile} onChange={(e) => setCustomMobile(e.target.value)} placeholder="e.g. 9876543210" required /></Field>
-                <Field label="Age (Years)"><Input type="number" value={customAge} onChange={(e) => setCustomAge(e.target.value)} /></Field>
-                <Field label="Gender">
-                  <Select value={customGender} onChange={(e) => setCustomGender(e.target.value)}>
-                    <option value="Male">Male</option><option value="Female">Female</option><option value="Other">Other</option>
-                  </Select>
+            {isHomeCollection && (
+              <div className="grid gap-3 sm:grid-cols-3">
+                <Field label="Collection address *" className="sm:col-span-2">
+                  <Input value={address} onChange={(e) => setAddress(e.target.value)} placeholder="House / flat no., street, landmark, area, city" required />
+                </Field>
+                <Field label="PIN code *">
+                  <Input value={pinCode} onChange={(e) => setPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="e.g. 201301" inputMode="numeric" required />
                 </Field>
               </div>
             )}
-          </div>
-
-          {/* Multiple Test Selection & Cart Table */}
-          <div className="space-y-4 border-t border-border pt-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="font-bold text-base text-foreground">Step 1: Select Tests</h3>
-                <p className="text-xs text-muted-foreground">
-                  {selectedLab ? `Showing only tests conducted by ${selectedLab.name}` : 'Search tests from all partner labs. The lab list below narrows to labs that conduct them.'}
-                </p>
-              </div>
-              <span className="mono rounded bg-primary/10 px-2.5 py-1 text-xs font-bold text-primary">{selectedTests.length} Tests Selected</span>
-            </div>
-
-            {/* Test Search & Picker (lab's own catalogue only) */}
-            <div className="relative">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" size={16} />
-              <Input
-                value={testSearch}
-                onChange={(e) => setTestSearch(e.target.value)}
-                onFocus={() => setTestPickerOpen(true)}
-                onBlur={() => setTestPickerOpen(false)}
-                placeholder={selectedLab ? `Search ${labTests.length} tests in ${selectedLab.name} (e.g. CBC, Lipid, Thyroid)...` : `Search ${allLabsTests.length} tests across all partner labs (e.g. CBC, Lipid, Thyroid)...`}
-                className="pl-9"
-              />
-              {(testSearch || testPickerOpen) && (
-                <div
-                  className="absolute left-0 right-0 top-full z-20 mt-1 max-h-64 overflow-y-auto rounded-xl border border-border bg-card shadow-xl p-1"
-                  onMouseDown={(e) => e.preventDefault()}
-                >
-                  {filteredTests.length === 0 && (
-                    <div className="p-4 text-center text-xs text-muted-foreground">
-                      {selectedLab
-                        ? (labTests.length === 0
-                          ? `${selectedLab.name} has no tests yet. Add tests in Partner Labs → Manage Tests.`
-                          : `No test in ${selectedLab.name} matches "${testSearch}". Use "Change Lab" to book it at another lab.`)
-                        : (allLabsTests.length === 0
-                          ? 'No partner lab has tests yet. Add tests in Partner Labs → Manage Tests.'
-                          : `No test matches "${testSearch}".`)}
-                    </div>
-                  )}
-                  {filteredTests.map((t: any) => {
-                    const paramList: TestParameter[] = Array.isArray(t.parameters) ? t.parameters : [];
-
-                    return (
-                      <button
-                        key={t.id}
-                        type="button"
-                        onClick={() => { addTestToCart(t); setTestSearch(''); }}
-                        className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-xs text-left hover:bg-muted transition-colors"
-                      >
-                        <div className="flex-1 pr-3">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-bold">{t.name}</span>
-                            <span className="mono text-[10px] text-muted-foreground">({t.testCode || t.id})</span>
-                            {paramList.length > 0 && (
-                              <span className="mono rounded bg-primary/15 px-2 py-0.5 text-[10px] font-bold text-primary flex items-center gap-1">
-                                🔬 {paramList.length} Parameters
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] text-muted-foreground mt-0.5">
-                            {t.department} · Pre-prep: {t.instructions || 'No special preparation needed.'}
-                          </div>
-                          {!selectedLab && Array.isArray(t.labNames) && (
-                            <div className="text-[10px] font-semibold text-[#167366] mt-0.5 truncate max-w-[380px]">
-                              <Building2 size={10} className="inline mr-1" />
-                              Available at: {t.labNames.join(', ')}
-                            </div>
-                          )}
-                          {paramList.length > 0 && (
-                            <div className="text-[10px] text-primary/80 font-medium truncate max-w-[380px] mt-0.5">
-                              🔬 Included: {paramList.map((p) => p.name).join(', ')}
-                            </div>
-                          )}
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div className="font-bold text-primary">
-                            {!selectedLab && t.minPrice !== undefined && t.minPrice !== t.maxPrice
-                              ? `${money(t.minPrice)} – ${money(t.maxPrice)}`
-                              : money(t.price)}
-                          </div>
-                          <div className="text-[9px] text-[#167366] font-medium">Share: {money(t.partnerShare || 0)}</div>
-                          {canViewIncentive && (
-                            <div className="text-[9px] text-[#a96816]">Inc: {money(t.agentIncentive || 0)}</div>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-          <div>
-            {/* Step 2: Mandatory Partner Lab Selection — only labs conducting the selected tests */}
-            <div className="rounded-2xl border border-border bg-card p-4 space-y-3 shadow-xs">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
-                <div className="flex items-center gap-2">
-                  <div className="grid size-8 place-items-center rounded-lg bg-primary/10 text-primary shrink-0">
-                    <Building2 size={16} />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-xs uppercase tracking-wider text-foreground">Assigned Partner Laboratory</span>
-                      <span className="mono rounded bg-destructive/10 px-1.5 py-0.2 text-[9px] font-bold text-destructive">MANDATORY *</span>
-                    </div>
-                    <p className="text-[11px] text-muted-foreground">
-                      {selectedTests.length > 0
-                        ? 'Step 2: Only labs that conduct all the selected tests are listed.'
-                        : 'Step 2: Add tests above — only labs that conduct them will be listed.'}
-                    </p>
-                  </div>
-                </div>
-                {selectedLab && (
-                  <span className="mono flex items-center gap-1 rounded-lg bg-[#e5f5f1] px-2.5 py-1 text-xs font-bold text-[#167366] border border-[#bce4db] w-fit shrink-0">
-                    <CheckCircle2 size={13} /> {selectedLab.name}
-                  </span>
-                )}
-              </div>
-
-              {selectedLab && !isChangingLab ? (
-                <div className="flex items-center justify-between rounded-xl border border-primary/30 bg-primary/5 p-3 shadow-xs">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="grid size-9 place-items-center rounded-xl bg-primary text-primary-foreground shrink-0 shadow-xs">
-                      <Building2 size={18} />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-bold text-sm text-foreground">{selectedLab.name}</span>
-                        <span className="mono rounded bg-[#e5f5f1] text-[#167366] px-2 py-0.5 text-[10px] font-bold border border-[#bce4db]">
-                          {labTests.length} Tests Available
-                        </span>
-                      </div>
-                      <div className="text-xs text-muted-foreground flex items-center gap-2 mt-0.5 truncate">
-                        <span>📍 {selectedLab.address}</span>
-                        {selectedLab.city && <span>· {selectedLab.city}</span>}
-                        {selectedLab.phone && <span>· 📞 {selectedLab.phone}</span>}
-                      </div>
-                    </div>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    className="h-8 text-xs font-semibold gap-1 shrink-0 ml-3 bg-card hover:bg-muted"
-                    onClick={() => { setIsChangingLab(true); setLabSearch(''); }}
-                  >
-                    <Edit3 size={13} /> Change Lab
-                  </Button>
-                </div>
-              ) : (
-                <div className="relative">
-                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" size={16} />
-                  <Input
-                    value={labSearch}
-                    onChange={(e) => setLabSearch(e.target.value)}
-                    placeholder="Search partner labs by name, city, address..."
-                    className="pl-9 bg-card"
-                    autoFocus={isChangingLab}
-                  />
-                  {/* Autocomplete Dropdown */}
-                  <div className="mt-1.5 max-h-56 overflow-y-auto rounded-xl border border-border bg-card shadow-2xl p-1.5 space-y-1">
-                    {eligibleLabs.length === 0 ? (
-                      <div className="p-4 text-center text-xs text-muted-foreground">
-                        {labSearch
-                          ? `No partner lab matching "${labSearch}" conducts the selected tests.`
-                          : 'No single partner lab conducts all the selected tests. Remove a test or add it to a lab in Partner Labs → Manage Tests.'}
-                      </div>
-                    ) : (
-                      eligibleLabs.map(({ lab, testCount, cartTotal }) => (
-                        <button
-                          key={lab.id}
-                          type="button"
-                          onClick={() => handleSelectLab(lab)}
-                          className={cx(
-                            'flex w-full items-center justify-between rounded-lg p-2.5 text-left text-xs transition-colors hover:bg-muted/70 cursor-pointer',
-                            selectedLabId === lab.id ? 'bg-primary/10 border border-primary/30' : ''
-                          )}
-                        >
-                          <div>
-                            <div className="font-bold text-foreground flex items-center gap-2">
-                              {lab.name}
-                              {lab.city && <span className="mono text-[10px] rounded bg-muted px-1.5 py-0.2 text-muted-foreground">{lab.city}</span>}
-                            </div>
-                            <div className="text-[11px] text-muted-foreground flex items-center gap-1 mt-0.5">
-                              <MapPin size={11} className="shrink-0" /> {lab.address}
-                            </div>
-                          </div>
-                          <div className="text-right shrink-0">
-                            <span className={cx(
-                              'mono rounded px-2 py-0.5 text-[10px] font-bold border',
-                              testCount > 0 ? 'bg-[#e5f5f1] text-[#167366] border-[#bce4db]' : 'bg-muted text-muted-foreground border-border'
-                            )}>
-                              {testCount > 0 ? `${testCount} Tests` : 'No Tests Added'}
-                            </span>
-                            {selectedTests.length > 0 && (
-                              <div className="mt-1 text-[11px] font-bold text-primary">{money(cartTotal)}</div>
-                            )}
-                          </div>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                  {isChangingLab && selectedLab && (
-                    <div className="mt-1.5 flex justify-end gap-4">
-                      <button
-                        type="button"
-                        onClick={() => { setSelectedLabId(''); setIsChangingLab(false); }}
-                        className="text-xs text-muted-foreground hover:text-destructive font-semibold hover:underline"
-                      >
-                        Clear lab (search tests from all labs)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setIsChangingLab(false)}
-                        className="text-xs text-muted-foreground hover:text-foreground font-semibold hover:underline"
-                      >
-                        Keep current lab ({selectedLab.name})
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-
-            {/* Selected Tests Cart Table */}
-            {selectedTests.length > 0 ? (
-              <div className="overflow-x-auto rounded-2xl border border-border">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-muted/45 text-[10px] uppercase font-bold text-muted-foreground">
-                    <tr>
-                      <th className="px-4 py-3">Test Code & Name</th>
-                      <th className="px-3 py-3">Patient Preparation Instructions</th>
-                      <th className="px-3 py-3 text-right">Price</th>
-                      <th className="px-3 py-3 text-right text-[#167366]">Partner Share</th>
-                      {canViewIncentive && <th className="px-3 py-3 text-right text-[#a96816]">Agent Inc.</th>}
-                      <th className="px-3 py-3 text-center">Qty</th>
-                      <th className="px-3 py-3 text-right">Line Total</th>
-                      <th className="px-3 py-3" />
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border font-medium">
-                    {selectedTests.map((item) => (
-                      <tr key={item.testId} className="hover:bg-muted/20">
-                        <td className="px-4 py-3 font-semibold">
-                          <div>{item.testName}</div>
-                          <div className="mono text-[10px] text-muted-foreground">{item.testCode}</div>
-                          <div className="mt-1">
-                            {item.parameters && item.parameters.length > 0 ? (
-                              <button
-                                type="button"
-                                onClick={() => setViewingParams({ testName: item.testName, testCode: item.testCode, parameters: item.parameters || [] })}
-                                className="inline-flex items-center gap-1 rounded border border-primary/25 bg-primary/10 hover:bg-primary/20 px-2 py-0.5 text-[10px] font-bold text-primary transition-colors"
-                              >
-                                <FlaskConical size={11} /> {item.parameters.length} Parameters (Inspect)
-                              </button>
-                            ) : (
-                              <span className="text-[10px] text-muted-foreground italic">Standard Test Panel</span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-3 py-3 text-muted-foreground text-[11px] max-w-[200px]">
-                          {item.instructions || 'No special preparation'}
-                        </td>
-                        <td className="px-3 py-3 text-right font-bold text-foreground">{money(item.price)}</td>
-                        <td className="px-3 py-3 text-right font-semibold text-[#167366]">{money(item.partnerShare)}</td>
-                        {canViewIncentive && (
-                          <td className="px-3 py-3 text-right font-semibold text-[#a96816]">{money(item.agentIncentive)}</td>
-                        )}
-                        <td className="px-3 py-3 text-center">
-                          <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-1.5 py-0.5">
-                            <button type="button" onClick={() => updateQuantity(item.testId, -1)} className="hover:text-primary font-bold px-1">-</button>
-                            <span className="mono font-bold px-1">{item.quantity}</span>
-                            <button type="button" onClick={() => updateQuantity(item.testId, 1)} className="hover:text-primary font-bold px-1">+</button>
-                          </div>
-                        </td>
-                        <td className="px-3 py-3 text-right font-bold text-primary">{money(item.lineTotal || item.price * item.quantity)}</td>
-                        <td className="px-3 py-3 text-right">
-                          <button type="button" onClick={() => removeTestFromCart(item.testId)} className="text-muted-foreground hover:text-destructive p-1">
-                            <Trash2 size={14} />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <div className="rounded-2xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
-                No tests added yet. Search above to add tests to this booking.
+            {!isHomeCollection && selectedLab && (
+              <div className="flex items-start gap-2 rounded-xl bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                <MapPin size={14} className="mt-0.5 shrink-0 text-primary" />
+                <span>Patient visits <strong className="text-foreground">{selectedLab.name}</strong>{selectedLab.address ? `, ${selectedLab.address}` : ''}.</span>
               </div>
             )}
+          </FormSection>
 
-            {/* Financial Summary Card */}
-            <div className="rounded-2xl border border-border bg-muted/30 p-4 space-y-4">
-              <div className={cx('grid gap-4', canViewIncentive ? 'sm:grid-cols-3' : 'sm:grid-cols-2')}>
-                <div className="rounded-xl border border-border bg-card p-3">
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Total Test Charges (MRP)</div>
-                  <div className="mt-1 text-xl font-bold text-foreground">{money(totalMRP)}</div>
-                </div>
-                <div className="rounded-xl border border-[#bce4db] bg-[#e5f5f1] p-3 text-[#167366]">
-                  <div className="text-[10px] font-bold uppercase tracking-wider">
-                    {currentUser.role === 'DOCTOR' ? 'Your Doctor Partner Share' : 'Total Partner Share'}
-                  </div>
-                  <div className="mt-1 text-xl font-bold">{money(totalPartnerShare)}</div>
-                </div>
-                {canViewIncentive && (
-                  <div className="rounded-xl border border-[#f5dfb8] bg-[#fff2dd] p-3 text-[#a96816]">
-                    <div className="text-[10px] font-bold uppercase tracking-wider">Total Agent Incentive</div>
-                    <div className="mt-1 text-xl font-bold">{money(totalAgentIncentive)}</div>
-                  </div>
-                )}
-              </div>
-
-              {/* Payment Collection Channel Selector */}
-              <div className="pt-3 border-t border-border space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <HandCoins className="text-primary" size={17} />
-                    <div className="font-bold text-xs uppercase tracking-wider text-foreground">
-                      Payment Collection Channel *
-                    </div>
-                  </div>
-                  <span className={cx(
-                    'mono text-[10px] font-bold px-2.5 py-0.5 rounded-full border',
-                    paymentCollectedBy === 'Oxycare'
-                      ? 'bg-primary/10 text-primary border-primary/30'
-                      : 'bg-[#e5f5f1] text-[#167366] border-[#167366]/30'
-                  )}>
-                    {paymentCollectedBy === 'Oxycare' ? 'Owner / Oxycare Direct' : 'Partner Handled'}
-                  </span>
-                </div>
-
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    onClick={() => setPaymentCollectedBy('Oxycare')}
-                    className={cx(
-                      'flex items-start gap-3 rounded-xl border p-3 text-left transition-all',
-                      paymentCollectedBy === 'Oxycare'
-                        ? 'border-primary bg-primary/5 ring-2 ring-primary/20 shadow-xs'
-                        : 'border-border bg-card hover:bg-muted/40'
-                    )}
-                  >
-                    <div className={cx('grid size-8 place-items-center rounded-lg mt-0.5 shrink-0', paymentCollectedBy === 'Oxycare' ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground')}>
-                      <Building2 size={16} />
-                    </div>
-                    <div>
-                      <div className="font-bold text-xs text-foreground flex items-center gap-1.5">
-                        Collected by Oxycare (Owner)
-                        {paymentCollectedBy === 'Oxycare' && <CheckCircle2 size={13} className="text-primary" />}
-                      </div>
-                      <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
-                        Collected directly by Oxycare Diagnostic Center via Cash, UPI, or Card at center counter or phlebotomist visit.
-                      </p>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setPaymentCollectedBy('Partner')}
-                    className={cx(
-                      'flex items-start gap-3 rounded-xl border p-3 text-left transition-all',
-                      paymentCollectedBy === 'Partner'
-                        ? 'border-[#167366] bg-[#e5f5f1]/60 ring-2 ring-[#167366]/20 shadow-xs'
-                        : 'border-border bg-card hover:bg-muted/40'
-                    )}
-                  >
-                    <div className={cx('grid size-8 place-items-center rounded-lg mt-0.5 shrink-0', paymentCollectedBy === 'Partner' ? 'bg-[#167366] text-white' : 'bg-muted text-muted-foreground')}>
-                      <UserCheck size={16} />
-                    </div>
-                    <div>
-                      <div className="font-bold text-xs text-foreground flex items-center gap-1.5">
-                        Collected by Partner (Doctor / Agent)
-                        {paymentCollectedBy === 'Partner' && <CheckCircle2 size={13} className="text-[#167366]" />}
-                      </div>
-                      <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
-                        Collected directly by the Partner / Doctor who is making this booking. Reconciled through partner ledger passbook.
-                      </p>
-                    </div>
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2 pt-3 border-t border-border">
-                <Field label="Discount">
-                  <div className="flex gap-1.5">
-                    <Input
-                      type="number"
-                      min={0}
-                      max={discountType === 'percent' ? 100 : totalMRP}
-                      value={discount}
-                      onChange={(e) => setDiscount(e.target.value)}
-                      className="flex-1"
-                    />
-                    <div className="flex shrink-0 rounded-xl border border-input overflow-hidden">
+          {/* 5. Payment */}
+          <FormSection step={5} title="Payment">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Discount">
+                <div className="flex gap-1.5">
+                  <Input
+                    type="number"
+                    min={0}
+                    max={discountType === 'percent' ? 100 : totalMRP}
+                    value={discount}
+                    onChange={(e) => setDiscount(e.target.value)}
+                    className="flex-1"
+                  />
+                  <div className="flex shrink-0 overflow-hidden rounded-xl border border-input">
+                    {(['flat', 'percent'] as const).map((type) => (
                       <button
+                        key={type}
                         type="button"
-                        onClick={() => setDiscountType('flat')}
+                        onClick={() => setDiscountType(type)}
                         className={cx(
                           'px-3 text-xs font-bold transition-colors',
-                          discountType === 'flat' ? 'bg-primary text-primary-foreground' : 'bg-card text-muted-foreground hover:bg-muted'
+                          type === 'percent' && 'border-l border-input',
+                          discountType === type ? 'bg-primary text-primary-foreground' : 'bg-card text-muted-foreground hover:bg-muted'
                         )}
                       >
-                        ₹
+                        {type === 'flat' ? '₹' : '%'}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setDiscountType('percent')}
-                        className={cx(
-                          'px-3 text-xs font-bold transition-colors border-l border-input',
-                          discountType === 'percent' ? 'bg-primary text-primary-foreground' : 'bg-card text-muted-foreground hover:bg-muted'
-                        )}
-                      >
-                        %
-                      </button>
-                    </div>
+                    ))}
                   </div>
-                </Field>
-                <Field label="Discount Reason (optional)">
-                  <Input
-                    value={discountReason}
-                    onChange={(e) => setDiscountReason(e.target.value)}
-                    placeholder="e.g. Loyalty discount, Camp offer..."
-                    disabled={discountAmount <= 0}
-                  />
-                </Field>
-              </div>
-
+                </div>
+              </Field>
+              <Field label="Advance received (₹)">
+                <Input type="number" min={0} value={advancePayment} onChange={(e) => setAdvancePayment(e.target.value)} />
+              </Field>
               {discountAmount > 0 && (
-                <div className="flex items-center justify-between rounded-xl border border-[#f5dfb8] bg-[#fff2dd] px-3 py-2 text-[#a96816]">
-                  <span className="text-xs font-bold">
-                    Net Payable After Discount ({discountType === 'percent' ? `${discountInputNum}% = ${money(discountAmount)}` : money(discountAmount)} off)
-                  </span>
-                  <span className="mono text-base font-bold">{money(netPayable)}</span>
-                </div>
-              )}
-
-              <div className="grid gap-3 sm:grid-cols-2 pt-2 border-t border-border">
-                <Field label="Advance Payment Received (₹)">
-                  <Input type="number" value={advancePayment} onChange={(e) => setAdvancePayment(e.target.value)} />
+                <Field label="Discount reason (optional)" className="sm:col-span-2">
+                  <Input value={discountReason} onChange={(e) => setDiscountReason(e.target.value)} placeholder="e.g. Loyalty discount, camp offer" />
                 </Field>
-                <div className="flex flex-col justify-end">
-                  <div className="text-xs text-muted-foreground font-semibold">Remaining Net Amount Due:</div>
-                  <div className={cx('mono text-lg font-bold mt-1', remainingBalance > 0 ? 'text-amber-600' : 'text-emerald-600')}>
-                    {remainingBalance > 0 ? money(remainingBalance) : 'Fully Paid'}
-                  </div>
-                </div>
-              </div>
+              )}
             </div>
-          </div>
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Referring Doctor">
-              <Select value={doctor} onChange={(e) => { setDoctor(e.target.value); if (!referredBy) setReferredBy(e.target.value); }}>
-                <option value="">Direct / Self Referral</option>
-                {doctors.map((d) => <option key={d.id} value={d.name}>{d.name} ({d.hospital})</option>)}
-              </Select>
-            </Field>
-            <Field label="Booking Source">
-              <Select value={source} onChange={(e) => setSource(e.target.value)}>
-                <option value="Walk-in">Walk-in Direct</option>
-                <option value="Referral Agent">Referral Agent</option>
-                <option value="Doctor">Referring Doctor</option>
-                <option value="Home Collection">Home Collection</option>
-              </Select>
-            </Field>
-          </div>
-
-          <Field label="Clinical Notes / Special Instructions">
-            <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="e.g. Fasting 8 hrs required, patient brought prior scans" />
-          </Field>
-
-          {/* WhatsApp Notification Opt-in & Live Preview Card */}
-          <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4 transition-all">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="grid size-9 place-items-center rounded-xl bg-emerald-500/15 text-emerald-600">
-                  <MessageSquare size={18} />
-                </div>
-                <div>
-                  <div className="font-bold text-sm text-foreground flex items-center gap-2">
-                    WhatsApp Patient Notification
-                    <span className="mono rounded bg-emerald-100 text-emerald-800 text-[10px] px-2 py-0.5 font-bold border border-emerald-300">
-                      Auto Dispatch
+            <div>
+              <div className="mb-1.5 text-xs font-semibold text-muted-foreground">Payment collected by *</div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {([
+                  { value: 'Oxycare', title: 'Oxycare', detail: 'Cash, UPI or card at the centre or by our phlebotomist' },
+                  { value: 'Partner', title: 'Partner (doctor / agent)', detail: 'Collected by the partner, settled through the partner ledger' },
+                ] as const).map((o) => (
+                  <button
+                    key={o.value}
+                    type="button"
+                    onClick={() => setPaymentCollectedBy(o.value)}
+                    className={cx(
+                      'flex items-start gap-2.5 rounded-xl border p-3 text-left transition-all',
+                      paymentCollectedBy === o.value ? 'border-primary bg-primary/5 ring-2 ring-primary/15' : 'border-border hover:bg-muted/40'
+                    )}
+                  >
+                    <span className={cx('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border-2', paymentCollectedBy === o.value ? 'border-primary' : 'border-muted-foreground/40')}>
+                      {paymentCollectedBy === o.value && <span className="size-2 rounded-full bg-primary" />}
                     </span>
-                  </div>
-                  <div className="text-xs text-muted-foreground mt-0.5">
-                    Send booking confirmation, appointment slip, and test instructions to patient's mobile number.
-                  </div>
-                </div>
+                    <span>
+                      <span className="block text-xs font-bold text-foreground">{o.title}</span>
+                      <span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">{o.detail}</span>
+                    </span>
+                  </button>
+                ))}
               </div>
-              <label className="flex items-center gap-2 cursor-pointer select-none bg-card border border-border px-3 py-1.5 rounded-xl hover:border-emerald-500/50 transition-colors">
-                <input
-                  type="checkbox"
-                  checked={sendWhatsApp}
-                  onChange={(e) => setSendWhatsApp(e.target.checked)}
-                  className="size-4 rounded border-border text-emerald-600 focus:ring-emerald-500 cursor-pointer"
-                />
-                <span className="text-xs font-bold text-foreground">
-                  {sendWhatsApp ? 'Message Enabled' : 'Do Not Send'}
-                </span>
-              </label>
             </div>
+          </FormSection>
 
-            {sendWhatsApp && (
-              <div className="mt-3 rounded-xl border border-emerald-500/20 bg-card p-3.5 text-xs space-y-2 animate-in fade-in zoom-in-95">
-                <div className="flex items-center justify-between text-[11px] text-muted-foreground border-b border-border pb-2">
-                  <span>Recipient Phone: <strong className="text-foreground mono">{patientMode === 'registered' ? (selectedPatientObj?.mobile || 'Selected patient phone') : (customMobile || 'Provided phone')}</strong></span>
-                  <span className="text-emerald-700 font-semibold flex items-center gap-1">
-                    <CheckCircle2 size={12} /> Ready to send via WhatsApp API
-                  </span>
+          {/* 6. Other details */}
+          <FormSection step={6} title="Other details" hint="Optional.">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Referring doctor">
+                <Select value={doctor} onChange={(e) => { setDoctor(e.target.value); if (!referredBy) setReferredBy(e.target.value); }}>
+                  <option value="">Direct / self referral</option>
+                  {doctors.map((d) => <option key={d.id} value={d.name}>{d.name}{d.hospital ? ` (${d.hospital})` : ''}</option>)}
+                </Select>
+              </Field>
+              <Field label="Booking source">
+                <Select value={source} onChange={(e) => setSource(e.target.value)}>
+                  <option value="Walk-in">Walk-in</option>
+                  <option value="Referral Agent">Referral agent</option>
+                  <option value="Doctor">Referring doctor</option>
+                </Select>
+              </Field>
+              <Field label="Notes / special instructions" className="sm:col-span-2">
+                <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="e.g. Fasting 8 hrs, patient brought prior scans" />
+              </Field>
+            </div>
+          </FormSection>
+        </div>
+
+        {/* Booking summary (sticky on large screens) */}
+        <aside className="lg:sticky lg:top-4">
+          <Panel className="p-5 space-y-4">
+            <h3 className="text-sm font-bold text-foreground">Booking summary</h3>
+            <dl className="space-y-2 text-xs">
+              {[
+                ['Patient', (patientMode === 'registered' ? selectedPatientObj?.name : customName) || '—'],
+                ['Tests', selectedTests.length ? selectedTests.map((t) => t.testName).join(', ') : '—'],
+                ['Lab', selectedLab?.name || '—'],
+                ['Collection', collectionTimeLabel ? `${formatDay(collectionDate)}, ${collectionTimeLabel} · ${isHomeCollection ? 'Home' : 'Lab visit'}` : '—'],
+              ].map(([label, value]) => (
+                <div key={label} className="flex justify-between gap-3">
+                  <dt className="shrink-0 text-muted-foreground">{label}</dt>
+                  <dd className="text-right font-semibold text-foreground">{value}</dd>
                 </div>
-                <div className="text-foreground/80 italic font-sans leading-relaxed pt-0.5">
-                  "Namaste {patientMode === 'registered' ? (selectedPatientObj?.name || 'Patient') : (customName || 'Patient')}! Your diagnostic booking for {selectedTests.map((t) => t.testName).join(', ') || 'selected tests'} is confirmed at Oxycare Diagnostics ({isHomeCollection ? 'Home Collection' : 'Lab Visit'}). Sample collection: {collectionDate}{collectionTimeLabel ? `, ${collectionTimeLabel}` : ''}. {discountAmount > 0 ? `Total MRP: ${money(totalMRP)}, Discount: ${money(discountAmount)}, Net Payable: ${money(netPayable)}` : `Total: ${money(netPayable)}`}, Advance Paid: {money(Number(advancePayment))}, Balance: {money(remainingBalance)}. Payment Collection: {paymentCollectedBy === 'Partner' ? 'Handled by Partner' : 'Collected by Oxycare Diagnostics'}. We look forward to serving you."
-                </div>
+              ))}
+            </dl>
+            <div className="space-y-1.5 border-t border-border pt-3 text-xs">
+              <div className="flex justify-between"><span className="text-muted-foreground">Test charges</span><span className="font-semibold">{money(totalMRP)}</span></div>
+              {discountAmount > 0 && (
+                <div className="flex justify-between text-[#a96816]"><span>Discount{discountType === 'percent' ? ` (${discountInputNum}%)` : ''}</span><span className="font-semibold">− {money(discountAmount)}</span></div>
+              )}
+              <div className="flex justify-between text-sm"><span className="font-bold">Net payable</span><span className="font-bold">{money(netPayable)}</span></div>
+              <div className="flex justify-between"><span className="text-muted-foreground">Advance received</span><span className="font-semibold">{money(Number(advancePayment) || 0)}</span></div>
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">Balance due</span>
+                <span className={cx('font-bold', remainingBalance > 0 ? 'text-amber-600' : 'text-emerald-600')}>{remainingBalance > 0 ? money(remainingBalance) : 'Fully paid'}</span>
               </div>
-            )}
-          </div>
-
-          <div className="flex justify-end gap-2 pt-3">
-            <Button type="button" variant="secondary" onClick={() => navigate('/appointments')}>Cancel</Button>
-            <Button type="submit" disabled={submitting}>{submitting ? 'Creating Booking...' : `Confirm Booking (${selectedTests.length} Tests — ${money(netPayable)})`}</Button>
-          </div>
-        </form>
-      </Panel>
+              {(canViewIncentive || currentUser.role === 'DOCTOR') && totalPartnerShare > 0 && (
+                <div className="flex justify-between text-[#167366]"><span>{currentUser.role === 'DOCTOR' ? 'Your share' : 'Partner share'}</span><span className="font-semibold">{money(totalPartnerShare)}</span></div>
+              )}
+              {canViewIncentive && totalAgentIncentive > 0 && (
+                <div className="flex justify-between text-[#a96816]"><span>Agent incentive</span><span className="font-semibold">{money(totalAgentIncentive)}</span></div>
+              )}
+            </div>
+            <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs">
+              <input
+                type="checkbox"
+                checked={sendWhatsApp}
+                onChange={(e) => setSendWhatsApp(e.target.checked)}
+                className="mt-0.5 size-4 cursor-pointer"
+              />
+              <span>
+                <span className="flex items-center gap-1.5 font-bold text-foreground"><MessageSquare size={13} className="text-emerald-600" /> Send WhatsApp confirmation</span>
+                <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                  To {(patientMode === 'registered' ? selectedPatientObj?.mobile : customMobile) || 'the patient\'s mobile'}{remainingBalance > 0 ? ', with a payment-pending note' : ''}.
+                </span>
+              </span>
+            </label>
+            <div className="space-y-2">
+              <Button type="submit" disabled={submitting} className="w-full">
+                {submitting ? 'Creating booking...' : `Confirm booking · ${money(netPayable)}`}
+              </Button>
+              <Button type="button" variant="ghost" className="w-full" onClick={() => navigate('/appointments')}>Cancel</Button>
+            </div>
+          </Panel>
+        </aside>
+      </form>
 
       {/* Test Parameters Inspect Modal */}
       <ModalPortal isOpen={!!viewingParams} onClose={() => setViewingParams(null)} maxWidth="max-w-lg">
